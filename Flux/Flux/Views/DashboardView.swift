@@ -46,6 +46,15 @@ struct DashboardView: View {
         min(Double(todayIntake) / Double(max(dynamicDailyGoal, 1)), 1)
     }
 
+    /// Game rules use the base goal, not the dynamic goal: past days' dynamic
+    /// goals are not stored, so they cannot be re-judged consistently.
+    private var gameState: HydrationGameState {
+        HydrationGameEngine.state(
+            entries: waterRecords.map { HydrationEntry(amountML: $0.amountML, timestamp: $0.timestamp) },
+            baseGoalML: currentSettings.baseGoalML
+        )
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -66,14 +75,10 @@ struct DashboardView: View {
                     .padding(.bottom, 2)
                     hydrationCard
                     bottleCard
-                    if todayIntake > 0 {
-                        ForestProgressView(
-                            todayIntake: todayIntake,
-                            dailyGoal: dynamicDailyGoal,
-                            waterTrigger: waterTrigger
-                        )
-                    }
+                    let game = gameState
+                    ForestProgressView(game: game, waterTrigger: waterTrigger)
                     quickAddSection
+                    DailyQuestsCard(quests: game.todayQuests)
                 }
                 .padding(.horizontal)
                 .padding(.top, 12)
@@ -86,6 +91,10 @@ struct DashboardView: View {
             }
             .onChange(of: onboardingCompleted) { _, completed in
                 if completed { weatherManager.requestLocationAndWeather() }
+            }
+            // Rain on every new record, whatever logged it (quick add, scan, Siri, Watch, Health).
+            .onChange(of: waterRecords.count) { oldCount, newCount in
+                if newCount > oldCount { waterTrigger += 1 }
             }
             .fullScreenCover(isPresented: $showBottleSetup) {
                 BottleProfileScannerView()
@@ -252,8 +261,7 @@ struct DashboardView: View {
             todayTotalML: todayTotal,
             goalML: dynamicDailyGoal
         )
-        // Trigger raindrop animation in forest
-        waterTrigger += 1
+        // The forest's raindrop animation is triggered by `.onChange(of: waterRecords.count)`.
     }
 }
 
