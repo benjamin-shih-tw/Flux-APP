@@ -9,6 +9,7 @@ struct BottleScanBaseline: Codable, Equatable {
     // using it as evidence of today's measured water.
     var isManualStart: Bool?
     var session: StoredSession?
+    var isApproximate: Bool?
 
     struct StoredSession: Codable, Equatable {
         let startedAt: Date
@@ -16,7 +17,7 @@ struct BottleScanBaseline: Codable, Equatable {
     }
 
     func comparison(at date: Date, capacity: Double, calendar: Calendar = .current) -> Double? {
-        guard capacity.isFinite, capacity > 0, capacityML.isFinite, capacityML > 0,
+        guard isApproximate != true, capacity.isFinite, capacity > 0, capacityML.isFinite, capacityML > 0,
               abs(capacity - capacityML) <= max(1, capacity * 0.01),
               capturedAt <= date, calendar.isDate(capturedAt, inSameDayAs: date),
               remainingML.isFinite, (0...capacity).contains(remainingML) else { return nil }

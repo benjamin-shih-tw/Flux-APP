@@ -26,7 +26,7 @@ enum HydrationRecordStore {
 
     static func recordScan(remaining: Double, capturedAt: Date, heightCM: Double?, outerRadius: Double?,
                            bottle: BottleProfile, settings: UserSettings, expectedBaseline: BottleScanBaseline?,
-                           intent: ScanSaveIntent, in context: ModelContext) throws {
+                           intent: ScanSaveIntent, isApproximate: Bool = false, in context: ModelContext) throws {
         let capacity = bottle.totalVolumeMl
         let current = settings.scanBaseline(for: bottle.measurementID)
         guard current == expectedBaseline, capturedAt <= Date(), current.map({ $0.capturedAt < capturedAt }) ?? true,
@@ -34,13 +34,16 @@ enum HydrationRecordStore {
             throw RecordError.scanChanged
         }
         let prior = current?.comparison(at: capturedAt, capacity: capacity)
+        if isApproximate, intent == .recordDrink { throw RecordError.noDrinkDifference }
         let amount = intent.recordedAmount(previous: prior, remaining: remaining, capacity: capacity)
         if intent == .recordDrink, amount == nil { throw RecordError.noDrinkDifference }
         try save(in: context) {
-            try settings.setScanBaseline(.init(remainingML: remaining, capacityML: capacity, capturedAt: capturedAt),
+            let baseline = BottleScanBaseline(remainingML: remaining, capacityML: capacity, capturedAt: capturedAt,
+                                              isApproximate: isApproximate ? true : nil)
+            try settings.setScanBaseline(baseline,
                                          for: bottle.measurementID, heightCM: heightCM)
             if let amount { context.insert(WaterRecord(amountML: amount, timestamp: capturedAt)) }
-            if let outerRadius, outerRadius.isFinite, outerRadius > 0, bottle.calibrationOuterRadiusPx <= 0 {
+            if !isApproximate, let outerRadius, outerRadius.isFinite, outerRadius > 0, bottle.calibrationOuterRadiusPx <= 0 {
                 bottle.calibrationOuterRadiusPx = outerRadius
             }
         }

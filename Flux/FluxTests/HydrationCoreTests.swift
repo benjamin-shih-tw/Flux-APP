@@ -98,6 +98,37 @@ struct HydrationCoreTests {
         }
     }
 
+    @Test func approximateScanIsSavedButNeverCountsAsDrinkingOrCalibratesRim() throws {
+        let (container, settings, bottle, _) = try fixture()
+        let context = container.mainContext
+        let date = daytime()
+        let start = BottleScanBaseline(remainingML: 450, capacityML: 500, capturedAt: date)
+        try settings.setScanBaseline(start, for: bottle.measurementID)
+        #expect(throws: HydrationRecordStore.RecordError.self) {
+            try HydrationRecordStore.recordScan(
+                remaining: 250, capturedAt: date.addingTimeInterval(1), heightCM: 10, outerRadius: 240,
+                bottle: bottle, settings: settings, expectedBaseline: start, intent: .recordDrink,
+                isApproximate: true, in: context
+            )
+        }
+        try HydrationRecordStore.recordScan(
+            remaining: 250, capturedAt: date.addingTimeInterval(1), heightCM: 10, outerRadius: 240,
+            bottle: bottle, settings: settings, expectedBaseline: start, intent: .remainingOnly,
+            isApproximate: true, in: context
+        )
+        let saved = try #require(settings.scanBaseline(for: bottle.measurementID))
+        #expect(saved.remainingML == 250 && saved.isApproximate == true)
+        #expect(saved.comparison(at: date.addingTimeInterval(2), capacity: 500) == nil)
+        #expect(bottle.calibrationOuterRadiusPx == 0)
+        #expect(throws: HydrationRecordStore.RecordError.self) {
+            try HydrationRecordStore.recordScan(
+                remaining: 100, capturedAt: date.addingTimeInterval(2), heightCM: 5, outerRadius: nil,
+                bottle: bottle, settings: settings, expectedBaseline: saved, intent: .recordDrink, in: context
+            )
+        }
+        #expect(try context.fetchCount(FetchDescriptor<WaterRecord>()) == 0)
+    }
+
     @Test func editingKeepsIdentityAndUndoRemovesOnlyConfirmedRow() throws {
         let (container, settings, bottle, _) = try fixture()
         let context = container.mainContext

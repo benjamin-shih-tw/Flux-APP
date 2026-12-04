@@ -168,7 +168,7 @@ struct BottleStartingLevelForm: View {
         self.bottle = bottle
         self.baseline = baseline
         self.onSave = onSave
-        _input = State(initialValue: baseline.map { String($0.remainingML) } ?? "")
+        _input = State(initialValue: baseline.flatMap { $0.isApproximate == true ? nil : String($0.remainingML) } ?? "")
     }
 
     private var amount: Double? {

@@ -228,7 +228,7 @@ struct DashboardView: View {
 
                 if let valid, hasModel {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(valid.remainingML.formatted(.number.precision(.fractionLength(0)))) mL")
+                        Text("\(valid.isApproximate == true ? "約 " : "")\(valid.remainingML.formatted(.number.precision(.fractionLength(0)))) mL")
                             .font(.fluxFont(size: 25, relativeTo: .title2, weight: .bold).monospacedDigit())
                             .foregroundStyle(FluxTheme.accent)
                         Text("上次瓶內剩餘")

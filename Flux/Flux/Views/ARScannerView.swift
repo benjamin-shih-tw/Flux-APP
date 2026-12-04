@@ -38,6 +38,16 @@ struct ARScannerView: View {
     @State private var cameraDenied = false
     @State private var retryCapturedPhoto = false
     @State private var baselineAtCapture: BottleScanBaseline?
+    @State private var sideScan: SideScanSession?
+    @State private var showUnsupportedSideScan = false
+
+    private struct SideScanSession: Identifiable {
+        let id: UUID
+        let name: String
+        let signature: String
+        let profile: SideWaterProfile
+        let baseline: BottleScanBaseline?
+    }
 
     // The bottle used for this scan
     private var activeBottle: BottleProfile? {
@@ -105,7 +115,8 @@ struct ARScannerView: View {
 
                     Group {
                         if scenePhase == .active && !showBottleSelector && !showBottleProfileScanner && !showScanHelp
-                            && !showReviewSheet && !showError && !showManualEntry && !showStartingLevel && !retryCapturedPhoto {
+                            && !showReviewSheet && !showError && !showManualEntry && !showStartingLevel
+                            && !retryCapturedPhoto && sideScan == nil {
                             CalibratedWaterCameraView(
                                 hasBottle: activeBottle != nil,
                                 bottleOpeningDiameterCM: activeBottle?.diameterCM,
@@ -127,6 +138,15 @@ struct ARScannerView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 26))
                     .padding(.horizontal, 12)
                     .padding(.top, 13)
+                    Button(action: beginSideScan) {
+                        Label("側拍水量（限可見水線的水瓶）", systemImage: "camera")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .font(.fluxFont(.caption, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 4)
+                    .disabled(submitting || activeBottle == nil)
                     if cameraDenied {
                         Button("在系統設定允許相機") {
                             if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -181,7 +201,7 @@ struct ARScannerView: View {
             .alert("掃描水瓶", isPresented: $showScanHelp) {
                 Button("知道了", role: .cancel) { }
             } message: {
-                Text("將瓶口內緣對齊圓框並保持水平，鎖定外框後會自動對焦瓶內水面，拍攝後可直接確認或調整水面圈。")
+                Text("俯拍：將瓶口內緣對齊圓框並保持水平。側拍：只支援側面可見水線的特定水瓶，請從「側拍水量」進入。")
             }
             .sheet(isPresented: $showReviewSheet, onDismiss: {
                 if manualAfterReview {
@@ -225,6 +245,33 @@ struct ARScannerView: View {
                 BottleSelectorSheet()
                     .presentationDetents([.medium, .large])
             }
+            .sheet(item: $sideScan, onDismiss: {
+                if manualAfterReview {
+                    manualAfterReview = false
+                    showManualEntry = true
+                }
+            }) { session in
+                SideWaterScanSheet(name: session.name, profile: session.profile, baseline: session.baseline) { remaining, height, date, intent in
+                    guard let bottle = activeBottle, bottle.measurementID == session.id,
+                          bottleSignature(bottle) == session.signature else {
+                        throw HydrationRecordStore.RecordError.scanChanged
+                    }
+                    try HydrationRecordStore.recordScan(
+                        remaining: remaining, capturedAt: date, heightCM: height, outerRadius: nil,
+                        bottle: bottle, settings: currentSettings, expectedBaseline: session.baseline,
+                        intent: intent, in: modelContext
+                    )
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                } onManual: {
+                    manualAfterReview = true
+                    sideScan = nil
+                }
+            }
+            .alert("這個水瓶無法側拍估量", isPresented: $showUnsupportedSideScan) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("側拍需要已儲存的有效瓶身剖面，以及從側面看得見的水線。你可以改用俯拍或手動記錄。")
+            }
             .sheet(isPresented: $showManualEntry) {
                 WaterRecordForm(title: "手動記錄飲水", footer: "只新增飲水紀錄。如果已選水瓶，下次掃描會重新建立該瓶基準。") { amount, date in
                     try HydrationRecordStore.recordManualDrink(
@@ -264,6 +311,17 @@ struct ARScannerView: View {
     }
 
     @State private var retryable = false
+
+    private func beginSideScan() {
+        guard !submitting, let bottle = activeBottle else { return }
+        guard let profile = SideWaterProfile(heightCM: bottle.heightCM, capacityML: bottle.totalVolumeMl,
+                                             heights: bottle.profileHeightCM, radii: bottle.profileRadiusCM) else {
+            showUnsupportedSideScan = true
+            return
+        }
+        sideScan = SideScanSession(id: bottle.measurementID, name: bottle.name, signature: bottleSignature(bottle),
+                                   profile: profile, baseline: currentSettings.scanBaseline(for: bottle.measurementID))
+    }
 
     private func retryPhoto(_ capture: CalibratedWaterCapture) {
         retryCapturedPhoto = true
@@ -339,7 +397,7 @@ struct ARScannerView: View {
             remaining: result.remainingML, capturedAt: capturedAt,
             heightCM: result.waterHeightCM ?? result.waterDepthCM.map { max(0, bottle.heightCM - $0) },
             outerRadius: result.outerRadiusPx, bottle: bottle, settings: currentSettings,
-            expectedBaseline: baselineAtCapture, intent: intent, in: modelContext
+            expectedBaseline: baselineAtCapture, intent: intent, isApproximate: result.isApproximate, in: modelContext
         )
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
@@ -435,6 +493,8 @@ struct WaterSurfaceReviewSheet: View {
     @State private var confirming = false
     @State private var confirmError: String?
     @State private var markAsDrink = false
+    @State private var hasSelectedWaterline: Bool
+    @State private var serverReportedAmbiguity = false
 
     private let transform: SensorDisplayTransform
     private let rimCenterDisp: CGPoint
@@ -472,34 +532,39 @@ struct WaterSurfaceReviewSheet: View {
         }
 
         let initialIdx = review.recommendedCandidateIndex
-        if let idx = initialIdx, idx < review.candidates.count {
+        if let idx = initialIdx, review.candidates.indices.contains(idx) {
             let cand = review.candidates[idx]
             _selectedCandidateIndex = State(initialValue: idx)
             _selectedRadiusPx = State(initialValue: cand.radiusPx)
             _waterCenterDisp = State(initialValue: xform.toDisplay(CGPoint(x: cand.centerX, y: cand.centerY)))
             _isManuallyAdjusted = State(initialValue: review.autoResult == nil)
+            _hasSelectedWaterline = State(initialValue: !cand.likelyBase || review.autoResult != nil)
         } else {
             _selectedCandidateIndex = State(initialValue: nil)
             _selectedRadiusPx = State(initialValue: review.outerRadiusPx * 0.56)
             _waterCenterDisp = State(initialValue: rimDisp)
             _isManuallyAdjusted = State(initialValue: true)
+            _hasSelectedWaterline = State(initialValue: false)
         }
     }
 
     private var minRadiusPx: Double { max(12.0, review.outerRadiusPx * 0.20) }
     private var maxRadiusPx: Double { max(minRadiusPx + 4.0, review.outerRadiusPx * 0.94) }
 
-    private var liveLevel: (heightCM: Double, depthCM: Double, remainingML: Double)? {
-        if let idx = selectedCandidateIndex, idx < review.candidates.count {
+    private var liveLevel: TopDownWaterEstimate? {
+        guard hasSelectedWaterline else { return nil }
+        if !serverReportedAmbiguity, let idx = selectedCandidateIndex, idx < review.candidates.count {
             let cand = review.candidates[idx]
             if let ml = cand.remainingVolumeML,
                let h = cand.waterHeightCM,
                let d = cand.waterDepthCM,
+               ml.isFinite, (0...max(0, bottle.totalVolumeMl)).contains(ml),
+               h.isFinite, d.isFinite,
                abs(cand.radiusPx - selectedRadiusPx) < 0.5 {
-                return (h, d, ml)
+                return .init(heightCM: h, depthCM: d, remainingML: ml)
             }
         }
-        return WaterCaptureGeometry.solveWaterLevel(
+        if !serverReportedAmbiguity, let exact = WaterCaptureGeometry.solveWaterLevel(
             profileHeightsCM: review.reconciledHeightsCM,
             profileRadiiCM: review.reconciledRadiiCM,
             bottleHeightCM: bottle.heightCM,
@@ -507,12 +572,31 @@ struct WaterSurfaceReviewSheet: View {
             distanceCM: review.phoneToRimCM,
             focalLengthPx: review.focalLengthPx,
             observedRadiusPx: selectedRadiusPx
+        ), exact.remainingML.isFinite {
+            return .init(heightCM: exact.heightCM, depthCM: exact.depthCM, remainingML: exact.remainingML)
+        }
+        let inner = transform.toRaw(waterCenterDisp)
+        let offset = hypot(inner.x - review.outerCenterX, inner.y - review.outerCenterY)
+        // Keep the same centred-geometry constraint as the backend; do not
+        // turn a clipped/off-axis circle into an estimate.
+        guard review.imuAlignmentScore >= 0.82, (3...40).contains(review.phoneToRimCM),
+              offset <= review.outerRadiusPx * 0.15,
+              offset + selectedRadiusPx <= review.outerRadiusPx * 1.02,
+              selectedRadiusPx >= 8, selectedRadiusPx < review.outerRadiusPx * 0.98,
+              inner.x - selectedRadiusPx >= 0, inner.y - selectedRadiusPx >= 0,
+              inner.x + selectedRadiusPx <= Double(review.rawImageWidth),
+              inner.y + selectedRadiusPx <= Double(review.rawImageHeight) else { return nil }
+        return TopDownWaterEstimate.closest(
+            heights: review.reconciledHeightsCM, radii: review.reconciledRadiiCM,
+            bottleHeightCM: bottle.heightCM, capacityML: bottle.totalVolumeMl,
+            distanceCM: review.phoneToRimCM, focalPx: review.focalLengthPx,
+            observedPx: selectedRadiusPx, previousRemaining: previousRemaining
         )
     }
 
-    private var suggestedDrink: Int? {
-        guard let current = liveLevel?.remainingML else { return nil }
-        return BottleScanBaseline.suggestedDrink(previous: previousRemaining, remaining: current, capacity: bottle.totalVolumeMl)
+    private func suggestedDrink(for level: TopDownWaterEstimate?) -> Int? {
+        guard let level, level.approximation == nil else { return nil }
+        return BottleScanBaseline.suggestedDrink(previous: previousRemaining, remaining: level.remainingML, capacity: bottle.totalVolumeMl)
     }
 
     private var selectionModeLabel: String {
@@ -529,6 +613,8 @@ struct WaterSurfaceReviewSheet: View {
     }
 
     var body: some View {
+        let level = liveLevel
+        let drink = suggestedDrink(for: level)
         ZStack {
             FluxTheme.background.ignoresSafeArea()
 
@@ -606,6 +692,9 @@ struct WaterSurfaceReviewSheet: View {
                                     waterCenterDisp = rimCenterDisp
                                     selectedCandidateIndex = nil
                                     isManuallyAdjusted = true
+                                    markAsDrink = false
+                                    serverReportedAmbiguity = false
+                                    confirmError = nil
                                 }
                                 .font(.fluxFont(.caption2, weight: .semibold))
                                 .foregroundColor(.cyan)
@@ -669,9 +758,7 @@ struct WaterSurfaceReviewSheet: View {
                                     value: Binding(
                                         get: { min(maxRadiusPx, max(minRadiusPx, selectedRadiusPx)) },
                                         set: { newValue in
-                                            selectedRadiusPx = newValue
-                                            selectedCandidateIndex = nil
-                                            isManuallyAdjusted = true
+                                            setManualRadius(newValue)
                                         }
                                     ),
                                     in: minRadiusPx...maxRadiusPx
@@ -698,18 +785,20 @@ struct WaterSurfaceReviewSheet: View {
                                     .font(.fluxFont(.subheadline))
                                     .foregroundColor(.gray)
                                 Spacer()
-                                if let level = liveLevel {
+                                if let level {
                                     Text("≈ \(Int(level.remainingML.rounded())) ml")
                                         .font(.fluxFont(size: 26, relativeTo: .title2, weight: .bold))
                                         .foregroundColor(FluxTheme.accent)
                                 } else {
-                                    Text("此半徑無法唯一對應水位")
+                                    Text(hasSelectedWaterline ? "此圓框超出可估範圍" : "請先點選水面邊緣")
                                         .font(.fluxFont(.subheadline, weight: .semibold))
                                         .foregroundColor(.orange)
                                 }
                             }
 
-                            if let level = liveLevel {
+                            if let approximation = level?.approximation {
+                                approximationNote(approximation)
+                            } else if let level {
                                 HStack {
                                     Text(showDiagnostics ? "水深 \(String(format: "%.1f", level.depthCM)) cm · 水位高 \(String(format: "%.1f", level.heightCM)) cm" : "請確認橘色圈貼合水面邊緣")
                                         .font(.fluxFont(.caption))
@@ -722,7 +811,7 @@ struct WaterSurfaceReviewSheet: View {
                                     }
                                 }
                             }
-                            if let amount = suggestedDrink {
+                            if let amount = drink {
                                 Toggle("確認喝掉約 \(amount) mL", isOn: $markAsDrink)
                                     .font(.fluxFont(.caption, weight: .semibold))
                                     .tint(FluxTheme.accent)
@@ -749,6 +838,7 @@ struct WaterSurfaceReviewSheet: View {
                     }
                     .padding(.bottom, 16)
                 }
+                .disabled(confirming)
 
                 // Bottom CTA bar
                 HStack(spacing: 12) {
@@ -773,18 +863,18 @@ struct WaterSurfaceReviewSheet: View {
                                     .tint(.white)
                                     .scaleEffect(0.85)
                             }
-                            Text(confirmButtonTitle)
+                            Text(confirmButtonTitle(level: level, drink: drink))
                                 .font(.fluxFont(.headline, weight: .bold))
                                 .foregroundColor(.white)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                         .background(
-                            (liveLevel != nil && !confirming) ? FluxTheme.accent : Color.gray.opacity(0.4),
+                            (level != nil && !confirming) ? FluxTheme.accent : Color.gray.opacity(0.4),
                             in: RoundedRectangle(cornerRadius: 16)
                         )
                     }
-                    .disabled(liveLevel == nil || confirming)
+                    .disabled(level == nil || confirming)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -794,12 +884,33 @@ struct WaterSurfaceReviewSheet: View {
         }
     }
 
-    private var confirmButtonTitle: String {
+    private func confirmButtonTitle(level: TopDownWaterEstimate?, drink: Int?) -> String {
         if confirming { return "計算中…" }
-        if markAsDrink, let drank = suggestedDrink {
+        if level?.approximation != nil { return "儲存近似剩餘量" }
+        if markAsDrink, let drank = drink {
             return "記為飲水 \(drank) mL"
         }
         return "只更新瓶內水量"
+    }
+
+    private func approximationNote(_ approximation: TopDownWaterEstimate.Approximation) -> some View {
+        let range = approximation.compatibleVolumeML
+        return VStack(alignment: .leading, spacing: 4) {
+            if range.upperBound - range.lowerBound >= 1 {
+                let minML = Int(range.lowerBound.rounded(.down))
+                let maxML = Int(range.upperBound.rounded(.up))
+                Text("近似值 · 模型可能範圍 \(minML)–\(maxML) mL")
+                Text(approximation.usedPreviousRemaining
+                     ? "有多個水位符合此圓框，已參考同瓶當日的水量。"
+                     : "有多個水位符合此圓框，採模型範圍中間附近的可行值。")
+            } else {
+                Text(approximation.radiusErrorPx > 0 ? "近似值 · 使用與此圓框最接近的模型水位。" : "近似值 · 此圓框無法確認唯一水位。")
+            }
+            Text("請先確認橘框貼合水面；近似值只更新瓶內剩餘量，不計入飲水。")
+        }
+        .font(.fluxFont(.caption))
+        .foregroundStyle(.orange)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -947,11 +1058,12 @@ struct WaterSurfaceReviewSheet: View {
                             )
                             selectedCandidateIndex = nil
                             isManuallyAdjusted = true
+                            markAsDrink = false
+                            serverReportedAmbiguity = false
+                            confirmError = nil
                         } else if hypot(value.translation.width, value.translation.height) >= 5 {
                             let distPx = hypot(touchedDisp.x - waterCenterDisp.x, touchedDisp.y - waterCenterDisp.y)
-                            selectedRadiusPx = min(maxRadiusPx, max(minRadiusPx, distPx))
-                            selectedCandidateIndex = nil
-                            isManuallyAdjusted = true
+                            setManualRadius(distPx)
                         }
                     }
                     .onEnded { value in
@@ -977,9 +1089,7 @@ struct WaterSurfaceReviewSheet: View {
                             }
                         }
                         let distPx = hypot(touchedDisp.x - waterCenterDisp.x, touchedDisp.y - waterCenterDisp.y)
-                        selectedRadiusPx = min(maxRadiusPx, max(minRadiusPx, distPx))
-                        selectedCandidateIndex = nil
-                        isManuallyAdjusted = true
+                        setManualRadius(distPx)
                     }
             )
         }
@@ -1022,27 +1132,54 @@ struct WaterSurfaceReviewSheet: View {
     }
 
     private func selectCandidate(_ index: Int) {
-        guard index < review.candidates.count else { return }
+        guard !confirming, review.candidates.indices.contains(index) else { return }
         let cand = review.candidates[index]
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         selectedCandidateIndex = index
         selectedRadiusPx = cand.radiusPx
         waterCenterDisp = transform.toDisplay(CGPoint(x: cand.centerX, y: cand.centerY))
         isManuallyAdjusted = !(review.autoResult != nil && index == review.recommendedCandidateIndex)
+        hasSelectedWaterline = true
+        markAsDrink = false
+        serverReportedAmbiguity = false
         confirmError = nil
     }
 
     private func nudgeRadius(_ deltaPx: Double) {
-        selectedRadiusPx = min(maxRadiusPx, max(minRadiusPx, selectedRadiusPx + deltaPx))
+        setManualRadius(selectedRadiusPx + deltaPx)
+    }
+
+    private func setManualRadius(_ radius: Double) {
+        guard !confirming, radius.isFinite else { return }
+        selectedRadiusPx = min(maxRadiusPx, max(minRadiusPx, radius))
         selectedCandidateIndex = nil
         isManuallyAdjusted = true
+        hasSelectedWaterline = true
+        markAsDrink = false
+        serverReportedAmbiguity = false
         confirmError = nil
     }
 
     @MainActor
     private func confirmSelection() async {
+        guard !confirming, let level = liveLevel else { return }
         confirmError = nil
-        let approvedAmount = markAsDrink ? suggestedDrink : nil
+        if level.approximation != nil {
+            // Never ask the same strict endpoint to reject a known ambiguity
+            // again. Save only the exact same displayed, explicitly chosen value.
+            let result = WaterScanResult(
+                remainingML: level.remainingML, consumedML: nil,
+                waterDepthCM: level.depthCM, waterHeightCM: level.heightCM,
+                confidence: 0, methodUsed: "vision_review_approximate", outerRadiusPx: nil,
+                debugImageBase64: nil, message: "已儲存近似剩餘量",
+                echoSNRDB: nil, resonanceSNRDB: nil, resonanceFrequencyHz: nil,
+                acceptedAcousticRepeats: nil, isApproximate: true
+            )
+            do { try onConfirm(result, .remainingOnly) }
+            catch { confirmError = error.localizedDescription }
+            return
+        }
+        let approvedAmount = markAsDrink ? suggestedDrink(for: level) : nil
         let intent: ScanSaveIntent = approvedAmount == nil ? .remainingOnly : .recordDrink
         func save(_ result: WaterScanResult) throws {
             if let approvedAmount {
@@ -1081,6 +1218,11 @@ struct WaterSurfaceReviewSheet: View {
                 imuAlignmentScore: review.imuAlignmentScore
             )
             try save(result)
+        } catch WaterAPIManager.APIError.retake(let reason)
+            where reason.localizedCaseInsensitiveContains("no unique physical water height") {
+            serverReportedAmbiguity = true
+            markAsDrink = false
+            confirmError = liveLevel == nil ? "這個圓框不在可估範圍內。請先微調同一張照片的水面邊緣。" : nil
         } catch {
             confirmError = error.localizedDescription
         }
