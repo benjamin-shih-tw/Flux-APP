@@ -495,6 +495,8 @@ struct WaterSurfaceReviewSheet: View {
     @State private var markAsDrink = false
     @State private var hasSelectedWaterline: Bool
     @State private var serverReportedAmbiguity = false
+    @State private var selectedWaterLevelID: Double?
+    @State private var enteringKnownRemaining = false
 
     private let transform: SensorDisplayTransform
     private let rimCenterDisp: CGPoint
@@ -590,7 +592,7 @@ struct WaterSurfaceReviewSheet: View {
             heights: review.reconciledHeightsCM, radii: review.reconciledRadiiCM,
             bottleHeightCM: bottle.heightCM, capacityML: bottle.totalVolumeMl,
             distanceCM: review.phoneToRimCM, focalPx: review.focalLengthPx,
-            observedPx: selectedRadiusPx, previousRemaining: previousRemaining
+            observedPx: selectedRadiusPx
         )
     }
 
@@ -613,7 +615,8 @@ struct WaterSurfaceReviewSheet: View {
     }
 
     var body: some View {
-        let level = liveLevel
+        let estimate = liveLevel
+        let level = estimate?.confirmable(optionID: selectedWaterLevelID)
         let drink = suggestedDrink(for: level)
         ZStack {
             FluxTheme.background.ignoresSafeArea()
@@ -694,6 +697,7 @@ struct WaterSurfaceReviewSheet: View {
                                     isManuallyAdjusted = true
                                     markAsDrink = false
                                     serverReportedAmbiguity = false
+                                    selectedWaterLevelID = nil
                                     confirmError = nil
                                 }
                                 .font(.fluxFont(.caption2, weight: .semibold))
@@ -789,6 +793,10 @@ struct WaterSurfaceReviewSheet: View {
                                     Text("≈ \(Int(level.remainingML.rounded())) ml")
                                         .font(.fluxFont(size: 26, relativeTo: .title2, weight: .bold))
                                         .foregroundColor(FluxTheme.accent)
+                                } else if estimate?.approximation?.requiresChoice == true {
+                                    Text("請選擇水位")
+                                        .font(.fluxFont(.subheadline, weight: .semibold))
+                                        .foregroundColor(.orange)
                                 } else {
                                     Text(hasSelectedWaterline ? "此圓框超出可估範圍" : "請先點選水面邊緣")
                                         .font(.fluxFont(.subheadline, weight: .semibold))
@@ -796,7 +804,7 @@ struct WaterSurfaceReviewSheet: View {
                                 }
                             }
 
-                            if let approximation = level?.approximation {
+                            if let approximation = estimate?.approximation {
                                 approximationNote(approximation)
                             } else if let level {
                                 HStack {
@@ -863,7 +871,7 @@ struct WaterSurfaceReviewSheet: View {
                                     .tint(.white)
                                     .scaleEffect(0.85)
                             }
-                            Text(confirmButtonTitle(level: level, drink: drink))
+                            Text(confirmButtonTitle(estimate: estimate, level: level, drink: drink))
                                 .font(.fluxFont(.headline, weight: .bold))
                                 .foregroundColor(.white)
                         }
@@ -882,10 +890,23 @@ struct WaterSurfaceReviewSheet: View {
                 .background(FluxTheme.background.opacity(0.95))
             }
         }
+        .sheet(isPresented: $enteringKnownRemaining) {
+            BottleStartingLevelForm(bottle: bottle, baseline: nil, title: "輸入已知剩餘水量") { amount in
+                guard let amount else { return }
+                try onConfirm(
+                    WaterScanResult(remainingML: amount, consumedML: nil, waterDepthCM: nil, waterHeightCM: nil,
+                                    confidence: 0, methodUsed: "user_entered_remaining", outerRadiusPx: nil,
+                                    debugImageBase64: nil, message: "已儲存已知瓶內水量", echoSNRDB: nil,
+                                    resonanceSNRDB: nil, resonanceFrequencyHz: nil, acceptedAcousticRepeats: nil),
+                    .remainingOnly
+                )
+            }
+        }
     }
 
-    private func confirmButtonTitle(level: TopDownWaterEstimate?, drink: Int?) -> String {
+    private func confirmButtonTitle(estimate: TopDownWaterEstimate?, level: TopDownWaterEstimate?, drink: Int?) -> String {
         if confirming { return "計算中…" }
+        if estimate?.approximation?.requiresChoice == true, level == nil { return "先選擇水位" }
         if level?.approximation != nil { return "儲存近似剩餘量" }
         if markAsDrink, let drank = drink {
             return "記為飲水 \(drank) mL"
@@ -900,11 +921,36 @@ struct WaterSurfaceReviewSheet: View {
                 let minML = Int(range.lowerBound.rounded(.down))
                 let maxML = Int(range.upperBound.rounded(.up))
                 Text("近似值 · 模型可能範圍 \(minML)–\(maxML) mL")
-                Text(approximation.usedPreviousRemaining
-                     ? "有多個水位符合此圓框，已參考同瓶當日的水量。"
+                Text(approximation.requiresChoice
+                     ? "同一個圓框可能對應到差很多的水位，照片無法分辨。請選比較符合現況的水量。"
                      : "有多個水位符合此圓框，採模型範圍中間附近的可行值。")
             } else {
                 Text(approximation.radiusErrorPx > 0 ? "近似值 · 使用與此圓框最接近的模型水位。" : "近似值 · 此圓框無法確認唯一水位。")
+            }
+            if approximation.requiresChoice {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(approximation.options.enumerated()), id: \.element.id) { index, option in
+                            let label = index == 0 ? "較低" : (index == approximation.options.count - 1 ? "較高" : "水位 \(index + 1)")
+                            let selected = selectedWaterLevelID == option.id
+                            Button {
+                                selectedWaterLevelID = option.id
+                                confirmError = nil
+                            } label: {
+                                Text("\(label)・約 \(Int(option.remainingML.rounded())) mL")
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .frame(minHeight: 44)
+                                    .background(.orange.opacity(selected ? 0.27 : 0.09), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+                Button("輸入已知剩餘水量") { enteringKnownRemaining = true }
+                    .foregroundStyle(FluxTheme.accent)
+                    .padding(.vertical, 6)
             }
             Text("請先確認橘框貼合水面；近似值只更新瓶內剩餘量，不計入飲水。")
         }
@@ -1060,6 +1106,7 @@ struct WaterSurfaceReviewSheet: View {
                             isManuallyAdjusted = true
                             markAsDrink = false
                             serverReportedAmbiguity = false
+                            selectedWaterLevelID = nil
                             confirmError = nil
                         } else if hypot(value.translation.width, value.translation.height) >= 5 {
                             let distPx = hypot(touchedDisp.x - waterCenterDisp.x, touchedDisp.y - waterCenterDisp.y)
@@ -1142,6 +1189,7 @@ struct WaterSurfaceReviewSheet: View {
         hasSelectedWaterline = true
         markAsDrink = false
         serverReportedAmbiguity = false
+        selectedWaterLevelID = nil
         confirmError = nil
     }
 
@@ -1157,12 +1205,13 @@ struct WaterSurfaceReviewSheet: View {
         hasSelectedWaterline = true
         markAsDrink = false
         serverReportedAmbiguity = false
+        selectedWaterLevelID = nil
         confirmError = nil
     }
 
     @MainActor
     private func confirmSelection() async {
-        guard !confirming, let level = liveLevel else { return }
+        guard !confirming, let level = liveLevel?.confirmable(optionID: selectedWaterLevelID) else { return }
         confirmError = nil
         if level.approximation != nil {
             // Never ask the same strict endpoint to reject a known ambiguity
@@ -1222,6 +1271,7 @@ struct WaterSurfaceReviewSheet: View {
             where reason.localizedCaseInsensitiveContains("no unique physical water height") {
             serverReportedAmbiguity = true
             markAsDrink = false
+            selectedWaterLevelID = nil
             confirmError = liveLevel == nil ? "這個圓框不在可估範圍內。請先微調同一張照片的水面邊緣。" : nil
         } catch {
             confirmError = error.localizedDescription

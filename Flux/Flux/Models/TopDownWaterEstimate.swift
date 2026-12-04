@@ -7,15 +7,31 @@ struct TopDownWaterEstimate {
     let remainingML: Double
     var approximation: Approximation? = nil
 
+    struct Option: Identifiable {
+        let heightCM: Double
+        let remainingML: Double
+        var id: Double { heightCM }
+    }
+
     struct Approximation {
         let compatibleVolumeML: ClosedRange<Double>
-        let usedPreviousRemaining: Bool
+        let options: [Option]
+        let requiresChoice: Bool
         let radiusErrorPx: Double
+    }
+
+    /// A wide ambiguity has no default, even when one option matches history.
+    func confirmable(optionID: Double?) -> TopDownWaterEstimate? {
+        guard let approximation, approximation.requiresChoice else { return self }
+        guard let option = approximation.options.first(where: { $0.id == optionID }) else { return nil }
+        return TopDownWaterEstimate(heightCM: option.heightCM,
+                                    depthCM: max(0, heightCM + depthCM - option.heightCM),
+                                    remainingML: option.remainingML, approximation: approximation)
     }
 
     static func closest(
         heights: [Double], radii: [Double], bottleHeightCM: Double, capacityML: Double,
-        distanceCM: Double, focalPx: Double, observedPx: Double, previousRemaining: Double?
+        distanceCM: Double, focalPx: Double, observedPx: Double
     ) -> TopDownWaterEstimate? {
         guard heights.count >= 2, heights.count == radii.count,
               bottleHeightCM.isFinite, (1...100).contains(bottleHeightCM),
@@ -74,12 +90,13 @@ struct TopDownWaterEstimate {
         }
         guard let lo = spans.map(\.lowerBound).min(), let hi = spans.map(\.upperBound).max() else { return nil }
         let minML = volume(lo), maxML = volume(hi)
-        let prior = previousRemaining.flatMap { $0.isFinite && (0...capacityML).contains($0) ? $0 : nil }
-        let target = prior ?? (minML + maxML) / 2
+        let target = (minML + maxML) / 2
+        // This is a UX guardrail, not a measurement-accuracy claim.
+        let requiresChoice = maxML - minML > max(30, capacityML * 0.10)
 
         // Pick a feasible branch nearest the reference, never interpolate across
         // a gap between two heights that project to the same apparent radius.
-        func closestHeight(in span: ClosedRange<Double>) -> Double {
+        func closestHeight(in span: ClosedRange<Double>, to target: Double) -> Double {
             var a = span.lowerBound, b = span.upperBound
             if target <= volume(a) { return a }
             if target >= volume(b) { return b }
@@ -91,7 +108,7 @@ struct TopDownWaterEstimate {
         }
         var choice: (height: Double, ml: Double)?
         for span in spans {
-            let height = closestHeight(in: span)
+            let height = closestHeight(in: span, to: target)
             let ml = volume(height)
             if let current = choice {
                 let delta = abs(ml - target) - abs(current.ml - target)
@@ -100,11 +117,45 @@ struct TopDownWaterEstimate {
             choice = (height, ml)
         }
         guard let choice else { return nil }
+        var options: [Option] = []
+        if requiresChoice {
+            // Adjacent matching segments can form one continuous interval.
+            // Merge them so a sampled profile does not produce dozens of buttons.
+            var merged: [ClosedRange<Double>] = []
+            for span in spans.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                if let last = merged.last, span.lowerBound <= last.upperBound + epsilon {
+                    merged[merged.count - 1] = last.lowerBound...max(last.upperBound, span.upperBound)
+                } else {
+                    merged.append(span)
+                }
+            }
+            for span in merged {
+                let lower = volume(span.lowerBound), upper = volume(span.upperBound)
+                if upper - lower > max(30, capacityML * 0.10) {
+                    let mid = (lower + upper) / 2
+                    let height = closestHeight(in: span, to: mid)
+                    options.append(.init(heightCM: min(bottleHeightCM, span.lowerBound), remainingML: lower))
+                    options.append(.init(heightCM: min(bottleHeightCM, height), remainingML: volume(height)))
+                    options.append(.init(heightCM: min(bottleHeightCM, span.upperBound), remainingML: upper))
+                } else {
+                    let height = closestHeight(in: span, to: (lower + upper) / 2)
+                    options.append(.init(heightCM: min(bottleHeightCM, height), remainingML: volume(height)))
+                }
+            }
+            // De-duplicate practically indistinguishable labels while retaining
+            // the represented branch, rather than fabricating interpolated roots.
+            var distinct: [Option] = []
+            for option in options {
+                guard distinct.last.map({ abs($0.remainingML - option.remainingML) >= 1 && $0.id != option.id }) ?? true else { continue }
+                distinct.append(option)
+            }
+            options = distinct
+        }
         return TopDownWaterEstimate(
             heightCM: min(bottleHeightCM, choice.height),
             depthCM: max(0, bottleHeightCM - choice.height), remainingML: choice.ml,
             approximation: .init(compatibleVolumeML: minML...max(minML, maxML),
-                                 usedPreviousRemaining: prior != nil && maxML - minML > epsilon, radiusErrorPx: error)
+                                 options: options, requiresChoice: requiresChoice, radiusErrorPx: error)
         )
     }
 }

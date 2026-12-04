@@ -159,14 +159,17 @@ struct BottleStartingLevelForm: View {
     @Environment(\.dismiss) private var dismiss
     let bottle: BottleProfile
     let baseline: BottleScanBaseline?
+    let title: String
     let onSave: (Double?) throws -> Void
     @State private var input: String
     @State private var confirmingClear = false
     @State private var showingError = false
 
-    init(bottle: BottleProfile, baseline: BottleScanBaseline?, onSave: @escaping (Double?) throws -> Void) {
+    init(bottle: BottleProfile, baseline: BottleScanBaseline?, title: String = "設定起始水量",
+         onSave: @escaping (Double?) throws -> Void) {
         self.bottle = bottle
         self.baseline = baseline
+        self.title = title
         self.onSave = onSave
         _input = State(initialValue: baseline.flatMap { $0.isApproximate == true ? nil : String($0.remainingML) } ?? "")
     }
@@ -191,7 +194,7 @@ struct BottleStartingLevelForm: View {
                     Button("清除本瓶的掃描基準", role: .destructive) { confirmingClear = true }
                 }
             }
-            .navigationTitle("設定起始水量")
+            .navigationTitle(title)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
