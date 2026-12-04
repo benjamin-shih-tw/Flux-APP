@@ -16,7 +16,7 @@ struct MainTabView: View {
     @State private var selectedTab: FluxTab = .home
 
     private var recordSignature: [String] {
-        waterRecords.map { "\($0.id):\($0.amountML):\($0.timestamp.timeIntervalSince1970)" }
+        waterRecords.map { "\($0.id):\($0.amountML):\($0.timestamp.timeIntervalSince1970):\($0.healthSyncVersion ?? 1)" }
     }
 
     var body: some View {

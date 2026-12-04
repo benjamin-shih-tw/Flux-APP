@@ -6,7 +6,7 @@ import UIKit
 // MARK: - Main AR Scanner View
 struct ARScannerView: View {
     @Environment(\.modelContext) private var modelContext
-    @Environment(WatchConnectivityManager.self) private var watchManager
+    @Environment(\.openURL) private var openURL
     @Environment(WaterAPIManager.self) private var apiManager
 
     @Query(filter: #Predicate<BottleProfile> { $0.isDefault == true }) private var defaultBottles: [BottleProfile]
@@ -32,6 +32,12 @@ struct ARScannerView: View {
     @State private var showBottleSelector = false
     @State private var showBottleProfileScanner = false
     @State private var showScanHelp = false
+    @State private var showManualEntry = false
+    @State private var manualAfterReview = false
+    @State private var showStartingLevel = false
+    @State private var cameraDenied = false
+    @State private var retryCapturedPhoto = false
+    @State private var baselineAtCapture: BottleScanBaseline?
 
     // The bottle used for this scan
     private var activeBottle: BottleProfile? {
@@ -98,16 +104,19 @@ struct ARScannerView: View {
                     .padding(.horizontal, 16)
 
                     Group {
-                        if scenePhase == .active && !showBottleSelector && !showBottleProfileScanner && !showScanHelp && !showReviewSheet && !showError {
+                        if scenePhase == .active && !showBottleSelector && !showBottleProfileScanner && !showScanHelp
+                            && !showReviewSheet && !showError && !showManualEntry && !showStartingLevel && !retryCapturedPhoto {
                             CalibratedWaterCameraView(
                                 hasBottle: activeBottle != nil,
-                                bottleOpeningDiameterCM: activeBottle?.diameterCM
+                                bottleOpeningDiameterCM: activeBottle?.diameterCM,
+                                onCameraPermission: { cameraDenied = !$0 }
                             ) { capture in
                                 guard !submitting, let bottle = activeBottle else { return nil }
                                 submitting = true
                                 calibratedCapture = capture
                                 scanBottle = bottle
                                 scanBottleSignature = bottleSignature(bottle)
+                                baselineAtCapture = currentSettings.scanBaseline(for: bottle.measurementID)
                                 defer { submitting = false }
                                 return await sendImageToAPI(capture)
                             }
@@ -118,6 +127,21 @@ struct ARScannerView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 26))
                     .padding(.horizontal, 12)
                     .padding(.top, 13)
+                    if cameraDenied {
+                        Button("在系統設定允許相機") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                        .font(.fluxFont(.caption, weight: .semibold))
+                    }
+                    HStack {
+                        Button("手動記錄飲水") { showManualEntry = true }
+                        Spacer()
+                        Button("設定本瓶起始水量") { showStartingLevel = true }
+                            .disabled(activeBottle == nil)
+                    }
+                    .font(.fluxFont(.caption, weight: .semibold))
+                    .padding(.horizontal, 22)
+                    .disabled(submitting)
 
                     Spacer(minLength: 8)
 
@@ -159,7 +183,12 @@ struct ARScannerView: View {
             } message: {
                 Text("將瓶口內緣對齊圓框並保持水平，鎖定外框後會自動對焦瓶內水面，拍攝後可直接確認或調整水面圈。")
             }
-            .sheet(isPresented: $showReviewSheet) {
+            .sheet(isPresented: $showReviewSheet, onDismiss: {
+                if manualAfterReview {
+                    manualAfterReview = false
+                    showManualEntry = true
+                }
+            }) {
                 if let review = scanReview, let bottle = scanBottle, let capture = calibratedCapture {
                     let selectedRawImage: UIImage = {
                         let idx = review.selectedFocusIndex
@@ -172,12 +201,18 @@ struct ARScannerView: View {
                         review: review,
                         bottle: bottle,
                         baseSensorImage: selectedRawImage,
-                        onConfirm: { result in
-                            applyScanResult(result, bottle: bottle)
+                        previousRemaining: baselineAtCapture?.comparison(at: capture.capturedAt, capacity: bottle.totalVolumeMl),
+                        onConfirm: { result, intent in
+                            try applyScanResult(result, bottle: bottle, capturedAt: capture.capturedAt, intent: intent)
                             showReviewSheet = false
                             scanReview = nil
                         },
                         onRetake: {
+                            showReviewSheet = false
+                            scanReview = nil
+                        },
+                        onUseManual: {
+                            manualAfterReview = true
                             showReviewSheet = false
                             scanReview = nil
                         }
@@ -190,20 +225,60 @@ struct ARScannerView: View {
                 BottleSelectorSheet()
                     .presentationDetents([.medium, .large])
             }
+            .sheet(isPresented: $showManualEntry) {
+                WaterRecordForm(title: "手動記錄飲水", footer: "只新增飲水紀錄。如果已選水瓶，下次掃描會重新建立該瓶基準。") { amount, date in
+                    try HydrationRecordStore.recordManualDrink(
+                        amount: amount, at: date, in: modelContext, invalidatingBottle: activeBottle?.measurementID,
+                        settings: settingsList.first
+                    )
+                    calibratedCapture = nil
+                }
+            }
+            .sheet(isPresented: $showStartingLevel) {
+                if let bottle = activeBottle {
+                    BottleStartingLevelForm(bottle: bottle, baseline: settingsList.first?.scanBaseline(for: bottle.measurementID)) { amount in
+                        try HydrationRecordStore.save(in: modelContext) {
+                            if let amount {
+                                let baseline = BottleScanBaseline(remainingML: amount, capacityML: bottle.totalVolumeMl, capturedAt: Date())
+                                try currentSettings.setScanBaseline(baseline, for: bottle.measurementID)
+                            } else {
+                                try currentSettings.clearScanBaseline(for: bottle.measurementID)
+                            }
+                        }
+                    }
+                }
+            }
             .fullScreenCover(isPresented: $showBottleProfileScanner) {
                 BottleProfileScannerView()
             }
             .alert("掃描未完成", isPresented: $showError) {
-                Button("知道了") {}
+                if retryable, let capture = calibratedCapture {
+                    Button("重試這張照片") { retryPhoto(capture) }
+                }
+                Button("手動記錄飲水") { showManualEntry = true }
+                Button("重新拍攝", role: .cancel) { calibratedCapture = nil }
             } message: {
                 Text(errorMessage)
             }
         }
     }
 
+    @State private var retryable = false
+
+    private func retryPhoto(_ capture: CalibratedWaterCapture) {
+        retryCapturedPhoto = true
+        submitting = true
+        Task { @MainActor in
+            _ = await sendImageToAPI(capture)
+            submitting = false
+            retryCapturedPhoto = false
+        }
+    }
+
     // MARK: - Helpers
     @MainActor
     private func sendImageToAPI(_ capture: CalibratedWaterCapture) async -> String? {
+        retryable = false
         guard let bottle = scanBottle,
               scanIsCurrent(bottle) else {
             errorMessage = "瓶子資料已變更，請重新拍攝。"
@@ -212,30 +287,11 @@ struct ARScannerView: View {
         }
 
         do {
-            let previousScanAge = currentSettings.lastScanTimestamp.map {
-                max(0, Date().timeIntervalSince($0))
-            }
-            // A scan baseline belongs to the bottle/capacity it was recorded
-            // with.  Do not send a previous 1,500 ml bottle's value while the
-            // user is measuring a newly selected 600 ml bottle: the API quite
-            // correctly rejects that value before it can analyse the image.
-            let previousRemaining: Double? = {
-                guard currentSettings.lastScanTimestamp != nil,
-                      currentSettings.lastScanBottleID == bottle.measurementID,
-                      currentSettings.lastScanBottleCapacityML > 0,
-                      abs(currentSettings.lastScanBottleCapacityML - bottle.totalVolumeMl)
-                        <= max(1.0, bottle.totalVolumeMl * 0.01),
-                      currentSettings.lastScanRemainingML.isFinite,
-                      (0...bottle.totalVolumeMl).contains(currentSettings.lastScanRemainingML)
-                else { return nil }
-                return currentSettings.lastScanRemainingML
-            }()
-
+            // The backend measures the bottle only; drink accounting is local
+            // and requires a separate, explicit user decision.
             let review = try await apiManager.scanWaterVolumeForReview(
                 capture: capture,
-                bottle: bottle,
-                lastRemainingML: previousRemaining,
-                secondsSinceLastScan: previousScanAge
+                bottle: bottle
             )
             await MainActor.run {
                 guard scanIsCurrent(bottle) else {
@@ -247,9 +303,16 @@ struct ARScannerView: View {
                 showReviewSheet = true
             }
         } catch WaterAPIManager.APIError.retake(let reason) {
-            if reason.contains("lighting") { return "水面與反光難以區分，請換個光線位置再對齊。" }
-            if reason.contains("height") { return "水位有多種可能，請稍微改變拍攝距離再對齊。" }
-            return reason
+            errorMessage = reason.contains("height")
+                ? "這張照片無法判定唯一水位。請換個距離重拍，或直接手動記錄。"
+                : "未能確認水面。請避開反光、對準瓶口再拍，或直接手動記錄。"
+            showError = true
+        } catch WaterAPIManager.APIError.connectionFailed {
+            retryable = true
+            errorMessage = "無法連到掃描服務。請確認 Mac 後台和手機在同一個網路，且已允許 Flux 使用區域網路。連線恢復後可以重試原照片。"
+            showError = true
+        } catch is CancellationError {
+            return nil
         } catch {
             await MainActor.run {
                 errorMessage = error.localizedDescription
@@ -265,45 +328,20 @@ struct ARScannerView: View {
     }
 
     private func scanIsCurrent(_ bottle: BottleProfile) -> Bool {
-        allBottles.contains { $0.measurementID == bottle.measurementID }
+        activeBottle?.measurementID == bottle.measurementID
+            && allBottles.contains { $0.measurementID == bottle.measurementID }
             && scanBottleSignature == bottleSignature(bottle)
     }
 
-    private func applyScanResult(_ result: WaterScanResult, bottle: BottleProfile) {
-        guard scanIsCurrent(bottle) else {
-            errorMessage = "瓶子資料已變更，結果未保存；請重新拍攝。"
-            showError = true
-            return
-        }
-        if let consumed = result.consumedML, consumed > 0 {
-            addWater(Int(consumed.rounded()))
-        }
-
-        currentSettings.lastScanBottleID = bottle.measurementID
-        currentSettings.lastScanRemainingML = result.remainingML
-        currentSettings.lastScanBottleCapacityML = bottle.totalVolumeMl
-        currentSettings.lastScanTimestamp = calibratedCapture?.capturedAt ?? Date()
-        currentSettings.lastScanWaterHeightCM = result.waterHeightCM ?? result.waterDepthCM.map { max(0, bottle.heightCM - $0) } ?? 0
-
-        if let outerPx = result.outerRadiusPx, bottle.calibrationOuterRadiusPx <= 0 {
-            bottle.calibrationOuterRadiusPx = outerPx
-        }
-    }
-
-    private func addWater(_ amount: Int) {
-        let impact = UIImpactFeedbackGenerator(style: .heavy)
-        impact.impactOccurred()
-        let record = WaterRecord(amountML: amount)
-        modelContext.insert(record)
-        let todayStart = Calendar.current.startOfDay(for: Date())
-        let todayTotal = (try? modelContext.fetch(FetchDescriptor<WaterRecord>()))?
-            .filter { $0.timestamp >= todayStart }
-            .reduce(0) { $0 + $1.amountML } ?? amount
-        watchManager.sendWaterAdded(
-            amountML: amount,
-            todayTotalML: todayTotal,
-            goalML: max(currentSettings.baseGoalML, 1)
+    private func applyScanResult(_ result: WaterScanResult, bottle: BottleProfile, capturedAt: Date, intent: ScanSaveIntent) throws {
+        guard scanIsCurrent(bottle) else { throw HydrationRecordStore.RecordError.scanChanged }
+        try HydrationRecordStore.recordScan(
+            remaining: result.remainingML, capturedAt: capturedAt,
+            heightCM: result.waterHeightCM ?? result.waterDepthCM.map { max(0, bottle.heightCM - $0) },
+            outerRadius: result.outerRadiusPx, bottle: bottle, settings: currentSettings,
+            expectedBaseline: baselineAtCapture, intent: intent, in: modelContext
         )
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 }
 
@@ -381,8 +419,10 @@ struct WaterSurfaceReviewSheet: View {
     let review: WaterScanReview
     let bottle: BottleProfile
     let baseSensorImage: UIImage
-    let onConfirm: (WaterScanResult) -> Void
+    let previousRemaining: Double?
+    let onConfirm: (WaterScanResult, ScanSaveIntent) throws -> Void
     let onRetake: () -> Void
+    let onUseManual: () -> Void
 
     @Environment(WaterAPIManager.self) private var apiManager
 
@@ -394,6 +434,7 @@ struct WaterSurfaceReviewSheet: View {
     @State private var adjustingCenter = false
     @State private var confirming = false
     @State private var confirmError: String?
+    @State private var markAsDrink = false
 
     private let transform: SensorDisplayTransform
     private let rimCenterDisp: CGPoint
@@ -403,14 +444,18 @@ struct WaterSurfaceReviewSheet: View {
         review: WaterScanReview,
         bottle: BottleProfile,
         baseSensorImage: UIImage,
-        onConfirm: @escaping (WaterScanResult) -> Void,
-        onRetake: @escaping () -> Void
+        previousRemaining: Double?,
+        onConfirm: @escaping (WaterScanResult, ScanSaveIntent) throws -> Void,
+        onRetake: @escaping () -> Void,
+        onUseManual: @escaping () -> Void
     ) {
         self.review = review
         self.bottle = bottle
         self.baseSensorImage = baseSensorImage
+        self.previousRemaining = previousRemaining
         self.onConfirm = onConfirm
         self.onRetake = onRetake
+        self.onUseManual = onUseManual
 
         let xform = SensorDisplayTransform(
             rawWidth: Double(review.rawImageWidth),
@@ -465,11 +510,9 @@ struct WaterSurfaceReviewSheet: View {
         )
     }
 
-    private var liveConsumedML: Double? {
-        guard let baseline = review.lastRemainingBaselineML,
-              let current = liveLevel?.remainingML,
-              baseline > current else { return nil }
-        return baseline - current
+    private var suggestedDrink: Int? {
+        guard let current = liveLevel?.remainingML else { return nil }
+        return BottleScanBaseline.suggestedDrink(previous: previousRemaining, remaining: current, capacity: bottle.totalVolumeMl)
     }
 
     private var selectionModeLabel: String {
@@ -672,17 +715,26 @@ struct WaterSurfaceReviewSheet: View {
                                         .font(.fluxFont(.caption))
                                         .foregroundColor(.gray)
                                     Spacer()
-                                    if let drank = liveConsumedML, drank >= 1 {
-                                        Text("本次飲用 ≈ \(Int(drank.rounded())) ml")
-                                            .font(.fluxFont(.caption, weight: .semibold))
-                                            .foregroundColor(.green)
-                                    } else if review.lastRemainingBaselineML == nil {
-                                        Text("首次掃描基準")
+                                    if previousRemaining == nil {
+                                        Text("建立今天的水量基準")
                                             .font(.fluxFont(.caption))
                                             .foregroundColor(.gray)
                                     }
                                 }
                             }
+                            if let amount = suggestedDrink {
+                                Toggle("確認喝掉約 \(amount) mL", isOn: $markAsDrink)
+                                    .font(.fluxFont(.caption, weight: .semibold))
+                                    .tint(FluxTheme.accent)
+                                    .disabled(confirming)
+                                Text("如果是倒掉、分享或更換水瓶，請只更新瓶內水量。")
+                                    .font(.fluxFont(.caption))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Button("改為手動記錄飲水", action: onUseManual)
+                                .font(.fluxFont(.caption, weight: .semibold))
+                                .disabled(confirming)
 
                             if let confirmError {
                                 Text(confirmError)
@@ -744,10 +796,10 @@ struct WaterSurfaceReviewSheet: View {
 
     private var confirmButtonTitle: String {
         if confirming { return "計算中…" }
-        if let drank = liveConsumedML, drank >= 1 {
-            return "確認並記錄 (-\(Int(drank.rounded())) ml)"
+        if markAsDrink, let drank = suggestedDrink {
+            return "記為飲水 \(drank) mL"
         }
-        return "確認並保存"
+        return "只更新瓶內水量"
     }
 
     @ViewBuilder
@@ -990,11 +1042,26 @@ struct WaterSurfaceReviewSheet: View {
     @MainActor
     private func confirmSelection() async {
         confirmError = nil
+        let approvedAmount = markAsDrink ? suggestedDrink : nil
+        let intent: ScanSaveIntent = approvedAmount == nil ? .remainingOnly : .recordDrink
+        func save(_ result: WaterScanResult) throws {
+            if let approvedAmount {
+                let verified = BottleScanBaseline.suggestedDrink(
+                    previous: previousRemaining, remaining: result.remainingML, capacity: bottle.totalVolumeMl
+                )
+                guard verified == approvedAmount else {
+                    markAsDrink = false
+                    throw WaterAPIManager.APIError.serverError("實際重算的水量與預覽不同。請只更新瓶內水量，或手動記錄已知的飲水量。")
+                }
+            }
+            try onConfirm(result, intent)
+        }
         // Fast path: user confirmed the model's auto-accepted result without edits.
         if let auto = review.autoResult,
            !isManuallyAdjusted,
            selectedCandidateIndex == review.recommendedCandidateIndex {
-            onConfirm(auto)
+            do { try save(auto) }
+            catch { confirmError = error.localizedDescription }
             return
         }
 
@@ -1011,11 +1078,9 @@ struct WaterSurfaceReviewSheet: View {
                 innerCenter: waterRaw,
                 innerRadiusPx: selectedRadiusPx,
                 focalLengthPx: review.focalLengthPx,
-                imuAlignmentScore: review.imuAlignmentScore,
-                lastRemainingML: review.lastRemainingBaselineML,
-                secondsSinceLastScan: review.previousScanAgeSeconds
+                imuAlignmentScore: review.imuAlignmentScore
             )
-            onConfirm(result)
+            try save(result)
         } catch {
             confirmError = error.localizedDescription
         }

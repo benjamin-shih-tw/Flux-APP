@@ -17,7 +17,6 @@ struct AnalyticsView: View {
     @Query private var settingsList: [UserSettings]
     @Query(sort: \WaterRecord.timestamp, order: .reverse) private var waterRecords: [WaterRecord]
     @Environment(\.modelContext) private var modelContext
-    @Environment(HealthKitManager.self) private var healthManager
     @State private var showsSevenDayAverage = false
     @State private var showsHistory = false
     @State private var monthOffset = 0
@@ -124,16 +123,6 @@ struct AnalyticsView: View {
         lastSevenDays.reduce(0) { $0 + $1.amountML } / 7
     }
 
-    private var recentRecords: [WaterRecord] { Array(waterRecords.prefix(12)) }
-
-    private var csvExport: String {
-        let formatter = ISO8601DateFormatter()
-        let rows = waterRecords
-            .sorted { $0.timestamp < $1.timestamp }
-            .map { "\(formatter.string(from: $0.timestamp)),\($0.amountML)" }
-        return (["timestamp,amount_ml"] + rows).joined(separator: "\n")
-    }
-
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -147,7 +136,7 @@ struct AnalyticsView: View {
                                 .font(.system(size: 18))
                                 .frame(width: 38, height: 38)
                         }
-                        .accessibilityLabel("近期紀錄")
+                        .accessibilityLabel("飲水紀錄")
                     }
                     .padding(.bottom, 2)
                     HStack(spacing: 3) {
@@ -169,16 +158,7 @@ struct AnalyticsView: View {
             .background(FluxTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showsHistory) {
-                NavigationStack {
-                    ScrollView { recentLogCard.padding() }
-                        .background(FluxTheme.background)
-                        .navigationTitle("近期紀錄")
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { showsHistory = false }
-                            }
-                        }
-                }
+                HydrationHistorySheet()
             }
         }
     }
@@ -378,52 +358,6 @@ struct AnalyticsView: View {
             .frame(width: 51, height: 51)
             .background(unlocked ? FluxTheme.accent.opacity(0.12) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
             .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(unlocked ? FluxTheme.accent.opacity(0.55) : .white.opacity(0.1), lineWidth: 1) }
-    }
-
-    private var recentLogCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("近期紀錄")
-                    .font(.fluxFont(.headline))
-                Spacer()
-                ShareLink(item: csvExport) {
-                    Label("匯出 CSV", systemImage: "doc.text")
-                        .font(.fluxFont(.caption, weight: .bold))
-                }
-            }
-
-            if recentRecords.isEmpty {
-                Text("尚無飲水紀錄。可在首頁快速記錄，或掃描水瓶。")
-                    .font(.fluxFont(.subheadline))
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(recentRecords) { record in
-                    HStack {
-                        Image(systemName: "drop")
-                            .foregroundStyle(FluxTheme.accent)
-                        Text(record.timestamp.formatted(date: .abbreviated, time: .shortened))
-                            .font(.fluxFont(.subheadline))
-                        Spacer()
-                        Text("+\(record.amountML) ml")
-                            .font(.fluxFont(.subheadline, weight: .bold).monospacedDigit())
-                        Button(role: .destructive) {
-                            let deletedID = record.id
-                            modelContext.delete(record)
-                            Task { await healthManager.deleteWaterRecord(id: deletedID) }
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.fluxFont(.caption))
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("刪除紀錄")
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-        }
-        .padding()
-        .fluxCard(cornerRadius: 20)
-        .padding(.horizontal)
     }
 
     private func total(for date: Date) -> Int {
