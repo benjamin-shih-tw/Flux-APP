@@ -1,7 +1,7 @@
 import Foundation
 import UIKit
 
-/// Result from a top-down bottle scan via the Python backend.
+/// Result from a top-down scan or the local review-only fallback.
 struct WaterScanResult {
     let remainingML: Double
     let consumedML: Double?
@@ -16,6 +16,7 @@ struct WaterScanResult {
     let resonanceSNRDB: Double?
     let resonanceFrequencyHz: Double?
     let acceptedAcousticRepeats: Int?
+    var isApproximate = false
 }
 
 /// One ranked candidate water surface circle returned by the backend.

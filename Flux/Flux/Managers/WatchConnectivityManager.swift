@@ -134,6 +134,11 @@ final class WatchConnectivityManager: NSObject, WCSessionDelegate {
     private weak var weatherManager: WeatherKitManager?
     private weak var notificationManager: NotificationManager?
     private var latestSnapshotPayload: [String: Any]?
+    private let deletedWaterRecords = PersistentHydrationIDs(key: "flux_watch_deleted_record_ids")
+
+    func rememberLocalDeletion(_ id: UUID) {
+        deletedWaterRecords.insert(id.uuidString)
+    }
 
     var statusLabel: String {
         guard isSupported else { return "無法使用" }
@@ -306,6 +311,10 @@ final class WatchConnectivityManager: NSObject, WCSessionDelegate {
     }
 
     private func applyWatchWaterAdded(id: UUID, amountML: Int, timestamp: Date) async {
+        guard !deletedWaterRecords.contains(id.uuidString) else {
+            _ = await pushCurrentStateFromStore()
+            return
+        }
         do {
             let container = try resolveContainer()
             let context = container.mainContext
@@ -340,6 +349,7 @@ final class WatchConnectivityManager: NSObject, WCSessionDelegate {
                 try context.save()
                 lastReceivedSummary = "Undid entry from Watch"
             }
+            rememberLocalDeletion(id)
             if let health = healthManager {
                 await health.deleteWaterRecord(id: id)
             } else {
