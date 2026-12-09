@@ -106,6 +106,15 @@ struct AnalyticsView: View {
         return longest
     }
 
+    /// Milestones come from the game engine so they are judged on the whole
+    /// history, independent of the month shown in the heatmap.
+    private var gameState: HydrationGameState {
+        HydrationGameEngine.state(
+            entries: waterRecords.map { HydrationEntry(amountML: $0.amountML, timestamp: $0.timestamp) },
+            baseGoalML: currentSettings.baseGoalML
+        )
+    }
+
     private var daysMetThisMonth: Int {
         currentMonthDays.filter { $0.amountML >= dailyGoalML }.count
     }
@@ -330,34 +339,48 @@ struct AnalyticsView: View {
     }
 
     private var achievementsCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let milestones = gameState.milestones
+        return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("里程碑")
                     .font(.fluxFont(size: 13.5, relativeTo: .subheadline, weight: .semibold))
                 Spacer()
-                Text("\((!waterRecords.isEmpty ? 1 : 0) + (currentGoalStreak >= 7 ? 1 : 0) + (daysMetThisMonth >= 15 ? 1 : 0)) / 3")
+                Text("\(milestones.filter(\.isUnlocked).count) / \(milestones.count)")
                     .font(.fluxFont(size: 12, relativeTo: .caption, weight: .semibold))
                     .foregroundStyle(FluxTheme.accent)
             }
-            HStack {
-                achievement("drop.fill", unlocked: !waterRecords.isEmpty)
-                Spacer()
-                achievement("calendar", unlocked: currentGoalStreak >= 7)
-                Spacer()
-                achievement("leaf.fill", unlocked: daysMetThisMonth >= 15)
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(milestones) { milestone in
+                    achievement(milestone)
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
         .padding(14)
         .fluxCard(cornerRadius: 20)
     }
 
-    private func achievement(_ symbol: String, unlocked: Bool) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 21, weight: .medium))
-            .foregroundStyle(unlocked ? FluxTheme.accent : FluxTheme.muted.opacity(0.55))
-            .frame(width: 51, height: 51)
-            .background(unlocked ? FluxTheme.accent.opacity(0.12) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
-            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(unlocked ? FluxTheme.accent.opacity(0.55) : .white.opacity(0.1), lineWidth: 1) }
+    private func achievement(_ milestone: Milestone) -> some View {
+        let unlocked = milestone.isUnlocked
+        return VStack(spacing: 5) {
+            Image(systemName: milestone.symbolName)
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(unlocked ? FluxTheme.accent : FluxTheme.muted.opacity(0.55))
+                .frame(width: 51, height: 51)
+                .background(unlocked ? FluxTheme.accent.opacity(0.12) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+                .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(unlocked ? FluxTheme.accent.opacity(0.55) : .white.opacity(0.1), lineWidth: 1) }
+            Text(milestone.title)
+                .font(.fluxFont(size: 11, relativeTo: .caption2, weight: .semibold))
+                .foregroundStyle(unlocked ? Color.primary : FluxTheme.muted)
+            Text(unlocked ? "已達成" : milestone.target > 1 ? "\(milestone.progress) / \(milestone.target)" : milestone.detail)
+                .font(.fluxFont(size: 10, relativeTo: .caption2).monospacedDigit())
+                .foregroundStyle(FluxTheme.muted)
+                .multilineTextAlignment(.center)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(unlocked
+            ? "\(milestone.title)，已達成"
+            : "\(milestone.title)，未達成。\(milestone.detail)，目前 \(milestone.progress)／\(milestone.target)")
     }
 
     private func total(for date: Date) -> Int {

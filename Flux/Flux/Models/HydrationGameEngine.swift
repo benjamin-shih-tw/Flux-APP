@@ -81,6 +81,27 @@ struct DailyQuest: Identifiable, Equatable {
     var fraction: Double { Double(progress) / Double(max(target, 1)) }
 }
 
+enum MilestoneKind: String, CaseIterable {
+    case firstSip
+    case weekStreak
+    case regularMonth
+}
+
+/// A one-time achievement. Judged from the whole history, so once reached it
+/// stays unlocked even after the streak breaks or the month ends.
+struct Milestone: Identifiable, Equatable {
+    let kind: MilestoneKind
+    let title: String
+    let detail: String
+    let symbolName: String
+    /// Best progress ever reached, capped at `target`.
+    let progress: Int
+    let target: Int
+
+    var id: String { kind.rawValue }
+    var isUnlocked: Bool { progress >= target }
+}
+
 struct LevelProgress: Equatable {
     let level: Int
     let xpIntoLevel: Int
@@ -101,7 +122,11 @@ struct HydrationGameState: Equatable {
     let totalXP: Int
     let todayXP: Int
     let levelProgress: LevelProgress
+    /// Longest streak ever reached (freeze-protected days keep it alive).
+    let bestStreak: Int
+    let milestones: [Milestone]
 
+    var unlockedMilestoneCount: Int { milestones.filter(\.isUnlocked).count }
     var level: Int { levelProgress.level }
     var todayProgress: Double { min(Double(todayIntakeML) / Double(max(goalML, 1)), 1) }
     var hasTreeToday: Bool { forest.last?.day == today }
@@ -118,6 +143,8 @@ enum HydrationGameEngine {
     static let questXP = 10
     static let goalDayXP = 10
     static let questsPerDay = 3
+    static let milestoneStreakDays = 7
+    static let milestoneGoalDaysInMonth = 15
 
     static let earlyBirdHour = 10
     static let halfGoalDeadlineHour = 14
@@ -152,6 +179,8 @@ enum HydrationGameEngine {
         var forest: [ForestTree] = []
         var frozenDays: [Date] = []
         var totalXP = 0
+        var bestStreak = 0
+        var goalDaysByMonth: [Date: Int] = [:]
 
         if var day = byDay.keys.min() {
             while day <= today {
@@ -161,6 +190,9 @@ enum HydrationGameEngine {
 
                 if intake >= goal {
                     streak += 1
+                    bestStreak = max(bestStreak, streak)
+                    let month = calendar.dateInterval(of: .month, for: day)?.start ?? day
+                    goalDaysByMonth[month, default: 0] += 1
                     forest.append(ForestTree(day: day, species: .forStreak(streak)))
                     if streak % freezeEveryStreakDays == 0 {
                         freezes = min(freezes + 1, maxFreezes)
@@ -194,8 +226,32 @@ enum HydrationGameEngine {
             todayQuests: quests(for: today, entries: todayEntries, goalML: goal, calendar: calendar),
             totalXP: totalXP,
             todayXP: xp(for: todayEntries, goalML: goal, day: today, calendar: calendar),
-            levelProgress: levelProgress(forTotalXP: totalXP)
+            levelProgress: levelProgress(forTotalXP: totalXP),
+            bestStreak: bestStreak,
+            milestones: milestones(
+                hasAnyEntry: !byDay.isEmpty,
+                bestStreak: bestStreak,
+                bestGoalDaysInMonth: goalDaysByMonth.values.max() ?? 0
+            )
         )
+    }
+
+    // MARK: Milestones
+
+    static func milestones(hasAnyEntry: Bool, bestStreak: Int, bestGoalDaysInMonth: Int) -> [Milestone] {
+        [
+            Milestone(kind: .firstSip, title: "第一杯水", detail: "記錄第一筆喝水",
+                      symbolName: "drop.fill", progress: hasAnyEntry ? 1 : 0, target: 1),
+            Milestone(kind: .weekStreak, title: "連續一週",
+                      detail: "連續 \(milestoneStreakDays) 天達標",
+                      symbolName: "calendar",
+                      progress: min(bestStreak, milestoneStreakDays), target: milestoneStreakDays),
+            Milestone(kind: .regularMonth, title: "規律一個月",
+                      detail: "同一個月內達標 \(milestoneGoalDaysInMonth) 天",
+                      symbolName: "leaf.fill",
+                      progress: min(bestGoalDaysInMonth, milestoneGoalDaysInMonth),
+                      target: milestoneGoalDaysInMonth),
+        ]
     }
 
     // MARK: XP and levels

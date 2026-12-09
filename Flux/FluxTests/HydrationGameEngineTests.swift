@@ -148,4 +148,48 @@ struct HydrationGameEngineTests {
         #expect(HydrationGameEngine.levelProgress(forTotalXP: 100) == LevelProgress(level: 2, xpIntoLevel: 0, xpForNextLevel: 125))
         #expect(HydrationGameEngine.levelProgress(forTotalXP: 225) == LevelProgress(level: 3, xpIntoLevel: 0, xpForNextLevel: 150))
     }
+
+    // MARK: Milestones
+
+    private func milestone(_ kind: MilestoneKind, in game: HydrationGameState) -> Milestone {
+        game.milestones.first { $0.kind == kind }!
+    }
+
+    @Test @MainActor func firstSipUnlocksWithAnyDrink() {
+        #expect(!milestone(.firstSip, in: state([], now: date(10))).isUnlocked)
+        let game = state([entry(100, day: 10, hour: 8)], now: date(10, 9))
+        #expect(milestone(.firstSip, in: game).isUnlocked)
+        #expect(game.unlockedMilestoneCount == 1)
+    }
+
+    @Test @MainActor func weekStreakStaysUnlockedAfterTheStreakBreaks() {
+        // Days 1–7 met, then 8–10 missed: the single freeze covers day 8 only.
+        let game = state(goalDays(1...7), now: date(11, 9))
+        #expect(game.currentStreak == 0)
+        #expect(game.bestStreak == 7)
+        #expect(milestone(.weekStreak, in: game).isUnlocked)
+    }
+
+    @Test @MainActor func weekStreakShowsBestProgressWhileLocked() {
+        let game = state(goalDays(1...4) + goalDays(7...8), now: date(9, 9))
+        let week = milestone(.weekStreak, in: game)
+        #expect(!week.isUnlocked)
+        #expect(week.progress == 4)
+    }
+
+    @Test @MainActor func regularMonthNeedsFifteenGoalDaysInOneCalendarMonth() {
+        // 14 goal days split across Nov and Dec must not count as one month.
+        let nov = (17...30).map { day in
+            HydrationEntry(amountML: goal,
+                           timestamp: calendar.date(from: DateComponents(year: 2026, month: 11, day: day, hour: 12))!)
+        }
+        let split = state(nov + goalDays(1...1), now: date(2, 9))
+        #expect(!milestone(.regularMonth, in: split).isUnlocked)
+        #expect(milestone(.regularMonth, in: split).progress == 14)
+
+        // Every other day, so no long streak, but 15 goal days in December.
+        let alternating = stride(from: 1, through: 29, by: 2).map { entry(goal, day: $0) }
+        let game = state(alternating, now: date(31, 9))
+        #expect(milestone(.regularMonth, in: game).isUnlocked)
+    }
 }
