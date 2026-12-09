@@ -47,8 +47,7 @@ private struct QuestRow: View {
                 Text(quest.title)
                     .font(.fluxFont(.subheadline))
                     .foregroundStyle(quest.isCompleted ? Color.secondary : Color.primary)
-                ProgressView(value: quest.fraction)
-                    .tint(tint)
+                GameProgressBar(value: quest.fraction, tint: tint)
             }
 
             Text("+\(HydrationGameEngine.questXP) XP")

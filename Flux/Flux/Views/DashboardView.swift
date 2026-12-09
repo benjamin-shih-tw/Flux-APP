@@ -23,6 +23,14 @@ struct DashboardView: View {
     @State private var undoTarget: HydrationRecordDraft?
     @State private var showsUndo = false
     @State private var showsRecordError = false
+    // Mini-game feedback: the last seen state, so each new record can be diffed.
+    @State private var lastGame: HydrationGameState?
+    @State private var pendingEvents: [GameEvent] = []
+    @State private var banner: GameBannerItem?
+    @State private var xpFloat: XPFloat?
+    @State private var celebrationTick = 0
+    @State private var showsCollection = false
+    @AppStorage("flux_forest_scenery") private var sceneryRaw = ForestScenery.meadow.rawValue
     @AppStorage("flux_onboarding_completed") private var onboardingCompleted = false
 
     private var currentSettings: UserSettings {
@@ -82,7 +90,11 @@ struct DashboardView: View {
                     hydrationCard
                     bottleCard
                     let game = gameState
-                    ForestProgressView(game: game, waterTrigger: waterTrigger)
+                    ForestProgressView(game: game,
+                                       waterTrigger: waterTrigger,
+                                       xpFloat: xpFloat,
+                                       scenery: ForestScenery.resolve(sceneryRaw, level: game.level),
+                                       onOpenCollection: { showsCollection = true })
                     quickAddSection
                     DailyQuestsCard(quests: game.todayQuests)
                 }
@@ -92,6 +104,19 @@ struct DashboardView: View {
             }
             .background(FluxTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+            .overlay(alignment: .top) {
+                if let banner {
+                    GameEventBanner(event: banner.event)
+                        .id(banner.id)
+                        .padding(.top, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .onTapGesture { showNextBanner() }
+                }
+            }
+            .sensoryFeedback(.success, trigger: celebrationTick)
+            .onAppear { lastGame = gameState }
+            // A new base goal re-judges history; don't celebrate that as a gain.
+            .onChange(of: currentSettings.baseGoalML) { _, _ in lastGame = gameState }
             .task {
                 if onboardingCompleted { weatherManager.requestLocationAndWeather() }
             }
@@ -101,6 +126,9 @@ struct DashboardView: View {
             // Rain on every new record, whatever logged it (quick add, scan, Siri, Watch, Health).
             .onChange(of: waterRecords.count) { oldCount, newCount in
                 if newCount > oldCount { waterTrigger += 1 }
+                let game = gameState
+                if let lastGame { celebrate(HydrationGameEngine.events(from: lastGame, to: game)) }
+                lastGame = game
             }
             .fullScreenCover(isPresented: $showBottleSetup) {
                 BottleProfileScannerView()
@@ -109,6 +137,9 @@ struct DashboardView: View {
                 WaterRecordForm(title: "記錄飲水") { amount, date in try storeDrink(amount, at: date) }
             }
             .sheet(isPresented: $showsHistory) { HydrationHistorySheet() }
+            .sheet(isPresented: $showsCollection) {
+                ForestCollectionSheet(game: gameState, sceneryRaw: $sceneryRaw)
+            }
             .sheet(item: $startingBottle) { bottle in
                 BottleStartingLevelForm(bottle: bottle, baseline: settingsList.first?.scanBaseline(for: bottle.measurementID)) { amount in
                     try HydrationRecordStore.save(in: modelContext) {
@@ -294,6 +325,37 @@ struct DashboardView: View {
                 .disabled(waterRecords.isEmpty)
             }
             .font(.fluxFont(.caption, weight: .medium))
+        }
+    }
+
+    // MARK: Mini-game feedback
+
+    private func celebrate(_ events: [GameEvent]) {
+        for event in events {
+            if case .xpGained(let amount) = event {
+                xpFloat = XPFloat(amount: amount)
+            } else {
+                pendingEvents.append(event)
+            }
+        }
+        if banner == nil { showNextBanner() }
+    }
+
+    /// Shows queued banners one at a time; a tap skips to the next one.
+    private func showNextBanner() {
+        guard !pendingEvents.isEmpty else {
+            withAnimation(.easeOut(duration: 0.25)) { banner = nil }
+            return
+        }
+        let item = GameBannerItem(event: pendingEvents.removeFirst())
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { banner = item }
+        celebrationTick += 1
+        UIAccessibility.post(notification: .announcement,
+                             argument: GameEventBanner(event: item.event).announcement)
+        Task {
+            try? await Task.sleep(for: .seconds(2.4))
+            // A tap may already have moved on; only the current banner advances.
+            if banner?.id == item.id { showNextBanner() }
         }
     }
 

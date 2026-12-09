@@ -26,8 +26,11 @@ struct HydrationGameEngineTests {
         days.map { entry(goal, day: $0) }
     }
 
-    private func state(_ entries: [HydrationEntry], now: Date) -> HydrationGameState {
-        HydrationGameEngine.state(entries: entries, baseGoalML: goal, now: now, calendar: calendar)
+    /// Rare drops are off by default so streak-species tests don't depend on
+    /// which dates happen to roll a rare tree.
+    private func state(_ entries: [HydrationEntry], now: Date, rareDropPercent: Int = 0) -> HydrationGameState {
+        HydrationGameEngine.state(entries: entries, baseGoalML: goal, now: now, calendar: calendar,
+                                  rareDropPercent: rareDropPercent)
     }
 
     @Test @MainActor func emptyHistoryStartsFresh() {
@@ -191,5 +194,85 @@ struct HydrationGameEngineTests {
         let alternating = stride(from: 1, through: 29, by: 2).map { entry(goal, day: $0) }
         let game = state(alternating, now: date(31, 9))
         #expect(milestone(.regularMonth, in: game).isUnlocked)
+    }
+
+    // MARK: Rare trees and level rewards
+
+    @Test @MainActor func rareDropsAreStableAndRoughlyTheConfiguredRate() {
+        var drops = 0
+        var day = calendar.date(from: DateComponents(year: 2027, month: 1, day: 1))!
+        for _ in 0..<1000 {
+            let first = HydrationGameEngine.rareDrop(for: day, level: 15, percent: 10, calendar: calendar)
+            let again = HydrationGameEngine.rareDrop(for: day, level: 15, percent: 10, calendar: calendar)
+            #expect(first == again)
+            if let first {
+                drops += 1
+                #expect(first.isRare)
+            }
+            day = calendar.date(byAdding: .day, value: 1, to: day)!
+        }
+        #expect((50...150).contains(drops))
+    }
+
+    @Test @MainActor func rarePoolGrowsWithLevel() {
+        #expect(TreeSpecies.rarePool(atLevel: 1) == [.maple])
+        #expect(TreeSpecies.rarePool(atLevel: 4) == [.maple])
+        #expect(TreeSpecies.rarePool(atLevel: 5) == [.maple, .crystal])
+        #expect(TreeSpecies.rarePool(atLevel: 15) == TreeSpecies.rareSpecies)
+    }
+
+    @Test @MainActor func guaranteedRareDropReplacesTheStreakSpecies() {
+        // Level 1 at the start of each of these days, so the pool is maple only.
+        let game = state(goalDays(1...2), now: date(2, 20), rareDropPercent: 100)
+        #expect(game.forest.map(\.species) == [.maple, .maple])
+        #expect(game.speciesCounts[.maple] == 2)
+        // Once planted, today's tree shows the real (rare) species.
+        #expect(game.todaySpecies == .maple)
+    }
+
+    @Test @MainActor func levelRewardsHaveAClearNextStep() {
+        #expect(LevelReward.rewards(atLevel: 5) == [.species(.crystal)])
+        #expect(LevelReward.rewards(atLevel: 2).isEmpty)
+        #expect(LevelReward.next(after: 1) == .scenery(.lakeside))
+        #expect(LevelReward.next(after: 15) == nil)
+        #expect(LevelReward.all.map(\.level) == LevelReward.all.map(\.level).sorted())
+    }
+
+    @Test @MainActor func lockedSceneryFallsBackToMeadow() {
+        #expect(ForestScenery.resolve("lakeside", level: 3) == .lakeside)
+        #expect(ForestScenery.resolve("lakeside", level: 2) == .meadow)
+        #expect(ForestScenery.resolve("not-a-scenery", level: 20) == .meadow)
+    }
+
+    // MARK: Events
+
+    @Test @MainActor func meetingTheGoalReportsXPQuestTreeAndLevelUp() {
+        // Dec 1 at noon earns 60 XP (level 1). Dec 2's quests are spreadOut,
+        // halfByAfternoon and earlyBird, so a goal drink at noon completes one
+        // quest and takes the total to 120 XP (level 2).
+        let old = state(goalDays(1...1), now: date(2, 20))
+        let new = state(goalDays(1...2), now: date(2, 20))
+        #expect(old.level == 1)
+        #expect(new.level == 2)
+
+        let events = HydrationGameEngine.events(from: old, to: new)
+        #expect(events.first == .xpGained(new.totalXP - old.totalXP))
+        let quests = events.compactMap { event -> QuestKind? in
+            if case .questCompleted(let quest) = event { return quest.kind }
+            return nil
+        }
+        #expect(quests == [.halfByAfternoon])
+        #expect(events.contains(.treePlanted(.sapling)))
+        #expect(events.last == .levelUp(level: 2, rewards: []))
+    }
+
+    @Test @MainActor func removingARecordOrANewDayIsNotCelebrated() {
+        let before = state(goalDays(1...1), now: date(2, 20))
+        let after = state(goalDays(1...2), now: date(2, 20))
+        #expect(HydrationGameEngine.events(from: after, to: before).isEmpty)
+
+        let yesterday = state(goalDays(1...1), now: date(1, 20))
+        let today = state(goalDays(1...1), now: date(2, 9))
+        #expect(HydrationGameEngine.events(from: yesterday, to: today).isEmpty)
     }
 }

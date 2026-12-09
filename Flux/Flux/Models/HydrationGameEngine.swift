@@ -19,10 +19,19 @@ struct HydrationEntry: Equatable {
 }
 
 enum TreeSpecies: String, CaseIterable {
+    // Streak species: chosen by the streak length on a goal day.
     case sapling
     case spruce
     case blossom
     case golden
+    // Rare species: a random drop on a goal day, unlocked by level.
+    case maple
+    case crystal
+    case moonlit
+    case rainbow
+
+    static let streakSpecies: [TreeSpecies] = [.sapling, .spruce, .blossom, .golden]
+    static let rareSpecies: [TreeSpecies] = [.maple, .crystal, .moonlit, .rainbow]
 
     /// Species planted on a goal day, chosen by the streak length on that day.
     static func forStreak(_ streak: Int) -> TreeSpecies {
@@ -34,24 +43,143 @@ enum TreeSpecies: String, CaseIterable {
         }
     }
 
+    /// Rare species that can drop for a player at `level`.
+    static func rarePool(atLevel level: Int) -> [TreeSpecies] {
+        rareSpecies.filter { ($0.unlockLevel ?? .max) <= level }
+    }
+
     var displayName: String {
         switch self {
         case .sapling: return "小樹"
         case .spruce: return "雲杉"
         case .blossom: return "櫻花"
         case .golden: return "金樹"
+        case .maple: return "楓樹"
+        case .crystal: return "水晶樹"
+        case .moonlit: return "月光樹"
+        case .rainbow: return "彩虹樹"
         }
     }
 
-    /// Streak length that unlocks this species.
-    var unlockStreak: Int {
+    var isRare: Bool { unlockLevel != nil }
+
+    /// Streak length that unlocks this species (streak species only).
+    var unlockStreak: Int? {
         switch self {
         case .sapling: return 1
         case .spruce: return 7
         case .blossom: return 30
         case .golden: return 100
+        default: return nil
         }
     }
+
+    /// Level at which this species joins the rare drop pool (rare species only).
+    var unlockLevel: Int? {
+        switch self {
+        case .maple: return 1
+        case .crystal: return 5
+        case .moonlit: return 10
+        case .rainbow: return 15
+        default: return nil
+        }
+    }
+}
+
+/// Backdrop of the forest card. Unlocked by level; the player picks one.
+enum ForestScenery: String, CaseIterable, Identifiable {
+    case meadow
+    case lakeside
+    case autumn
+    case snowfield
+    case starry
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .meadow: return "草原"
+        case .lakeside: return "湖畔"
+        case .autumn: return "秋林"
+        case .snowfield: return "雪原"
+        case .starry: return "星空"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .meadow: return "sun.max.fill"
+        case .lakeside: return "water.waves"
+        case .autumn: return "leaf.fill"
+        case .snowfield: return "snowflake"
+        case .starry: return "moon.stars.fill"
+        }
+    }
+
+    var unlockLevel: Int {
+        switch self {
+        case .meadow: return 1
+        case .lakeside: return 3
+        case .autumn: return 6
+        case .snowfield: return 9
+        case .starry: return 12
+        }
+    }
+
+    /// The stored choice if it is still unlocked, otherwise the default.
+    /// (Lowering the base goal can lower the level and re-lock a scenery.)
+    static func resolve(_ rawValue: String, level: Int) -> ForestScenery {
+        guard let scenery = ForestScenery(rawValue: rawValue), scenery.unlockLevel <= level else { return .meadow }
+        return scenery
+    }
+}
+
+/// Something a level unlocks, so XP always has a visible next goal.
+enum LevelReward: Equatable, Identifiable {
+    case species(TreeSpecies)
+    case scenery(ForestScenery)
+
+    var id: String {
+        switch self {
+        case .species(let species): return "species.\(species.rawValue)"
+        case .scenery(let scenery): return "scenery.\(scenery.rawValue)"
+        }
+    }
+
+    var level: Int {
+        switch self {
+        case .species(let species): return species.unlockLevel ?? 1
+        case .scenery(let scenery): return scenery.unlockLevel
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .species(let species): return "稀有樹：\(species.displayName)"
+        case .scenery(let scenery): return "地景：\(scenery.displayName)"
+        }
+    }
+
+    /// Every reward, in unlock order.
+    static let all: [LevelReward] = (
+        TreeSpecies.rareSpecies.map(LevelReward.species) + ForestScenery.allCases.map(LevelReward.scenery)
+    ).sorted { $0.level < $1.level }
+
+    static func rewards(atLevel level: Int) -> [LevelReward] {
+        all.filter { $0.level == level }
+    }
+
+    static func next(after level: Int) -> LevelReward? {
+        all.first { $0.level > level }
+    }
+}
+
+/// Something worth celebrating between two consecutive game states.
+enum GameEvent: Equatable {
+    case xpGained(Int)
+    case questCompleted(DailyQuest)
+    case treePlanted(TreeSpecies)
+    case levelUp(level: Int, rewards: [LevelReward])
 }
 
 struct ForestTree: Identifiable, Equatable {
@@ -130,10 +258,20 @@ struct HydrationGameState: Equatable {
     var level: Int { levelProgress.level }
     var todayProgress: Double { min(Double(todayIntakeML) / Double(max(goalML, 1)), 1) }
     var hasTreeToday: Bool { forest.last?.day == today }
-    /// Species today's tree will be if the goal is met today.
+    /// Today's planted tree, or the streak species it will be if the goal is
+    /// met. A rare drop is only revealed once the tree is planted.
     var todaySpecies: TreeSpecies {
-        TreeSpecies.forStreak(hasTreeToday ? currentStreak : currentStreak + 1)
+        if hasTreeToday, let planted = forest.last?.species { return planted }
+        return TreeSpecies.forStreak(currentStreak + 1)
     }
+    /// Trees planted per species, for the collection.
+    var speciesCounts: [TreeSpecies: Int] {
+        forest.reduce(into: [:]) { $0[$1.species, default: 0] += 1 }
+    }
+    var unlockedSceneries: [ForestScenery] {
+        ForestScenery.allCases.filter { $0.unlockLevel <= level }
+    }
+    var nextReward: LevelReward? { LevelReward.next(after: level) }
 }
 
 enum HydrationGameEngine {
@@ -145,6 +283,8 @@ enum HydrationGameEngine {
     static let questsPerDay = 3
     static let milestoneStreakDays = 7
     static let milestoneGoalDaysInMonth = 15
+    /// Chance that a goal day drops a rare tree instead of the streak species.
+    static let rareDropPercent = 10
 
     static let earlyBirdHour = 10
     static let halfGoalDeadlineHour = 14
@@ -157,7 +297,8 @@ enum HydrationGameEngine {
         entries: [HydrationEntry],
         baseGoalML: Int,
         now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        rareDropPercent: Int = HydrationGameEngine.rareDropPercent
     ) -> HydrationGameState {
         let goal = max(baseGoalML, 1)
         let today = calendar.startOfDay(for: now)
@@ -186,6 +327,9 @@ enum HydrationGameEngine {
             while day <= today {
                 let dayEntries = byDay[day] ?? []
                 let intake = total(dayEntries)
+                // The drop pool uses the level reached before this day, so the
+                // order of today's drinks cannot change which tree is planted.
+                let levelBeforeDay = levelProgress(forTotalXP: totalXP).level
                 totalXP += xp(for: dayEntries, goalML: goal, day: day, calendar: calendar)
 
                 if intake >= goal {
@@ -193,7 +337,8 @@ enum HydrationGameEngine {
                     bestStreak = max(bestStreak, streak)
                     let month = calendar.dateInterval(of: .month, for: day)?.start ?? day
                     goalDaysByMonth[month, default: 0] += 1
-                    forest.append(ForestTree(day: day, species: .forStreak(streak)))
+                    let rare = rareDrop(for: day, level: levelBeforeDay, percent: rareDropPercent, calendar: calendar)
+                    forest.append(ForestTree(day: day, species: rare ?? .forStreak(streak)))
                     if streak % freezeEveryStreakDays == 0 {
                         freezes = min(freezes + 1, maxFreezes)
                     }
@@ -234,6 +379,51 @@ enum HydrationGameEngine {
                 bestGoalDaysInMonth: goalDaysByMonth.values.max() ?? 0
             )
         )
+    }
+
+    // MARK: Events
+
+    /// What changed for the player between two states of the same day. Only
+    /// gains are reported: deleting a record or a new day yields nothing.
+    static func events(from old: HydrationGameState, to new: HydrationGameState) -> [GameEvent] {
+        guard old.today == new.today, new.totalXP > old.totalXP else { return [] }
+        var events: [GameEvent] = [.xpGained(new.totalXP - old.totalXP)]
+
+        let doneBefore = Set(old.todayQuests.filter(\.isCompleted).map(\.kind))
+        for quest in new.todayQuests where quest.isCompleted && !doneBefore.contains(quest.kind) {
+            events.append(.questCompleted(quest))
+        }
+        if !old.hasTreeToday && new.hasTreeToday {
+            events.append(.treePlanted(new.todaySpecies))
+        }
+        if new.level > old.level {
+            let rewards = (old.level + 1...new.level).flatMap { LevelReward.rewards(atLevel: $0) }
+            events.append(.levelUp(level: new.level, rewards: rewards))
+        }
+        return events
+    }
+
+    // MARK: Rare trees
+
+    /// The rare species dropped on `day`, if any. Seeded by the date (not
+    /// `Hasher`, which is randomized per launch) so history never changes.
+    static func rareDrop(for day: Date, level: Int, percent: Int, calendar: Calendar) -> TreeSpecies? {
+        let pool = TreeSpecies.rarePool(atLevel: level)
+        guard percent > 0, !pool.isEmpty else { return nil }
+        let parts = calendar.dateComponents([.year, .month, .day], from: day)
+        let dateSeed = UInt64((parts.year ?? 0) * 10_000 + (parts.month ?? 0) * 100 + (parts.day ?? 0))
+        // SplitMix64 rather than the quest LCG: consecutive dates give
+        // consecutive seeds, and the LCG's high bits would repeat a pattern.
+        let roll = splitMix64(dateSeed ^ 0x7EE5EED)
+        guard Int(roll % 100) < percent else { return nil }
+        return pool[Int(splitMix64(roll) % UInt64(pool.count))]
+    }
+
+    static func splitMix64(_ x: UInt64) -> UInt64 {
+        var z = x &+ 0x9E37_79B9_7F4A_7C15
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
 
     // MARK: Milestones

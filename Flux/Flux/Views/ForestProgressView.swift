@@ -3,10 +3,13 @@ import SwiftUI
 // MARK: - Forest Progress View
 /// The persistent forest: one tree per day the base goal was met, plus today's
 /// sapling growing with today's progress. All values come from
-/// `HydrationGameEngine`; logs trigger a cloud + raindrop animation.
+/// `HydrationGameEngine`; logs trigger a raindrop animation and an XP pop.
 struct ForestProgressView: View {
     let game: HydrationGameState
     let waterTrigger: Int     // Increment externally to trigger raindrop animation
+    var xpFloat: XPFloat? = nil
+    var scenery: ForestScenery = .meadow
+    var onOpenCollection: () -> Void = {}
 
     @State private var drops: [RaindropModel] = []
 
@@ -26,7 +29,10 @@ struct ForestProgressView: View {
                     VStack(spacing: 4) {
                         TreeView(growth: game.todayProgress, species: game.todaySpecies, size: 44)
                             .frame(width: 64, height: 56, alignment: .bottom)
-                        Text(game.hasTreeToday ? "今天種下了" : "今天的樹")
+                        Text(game.hasTreeToday
+                             ? "種下了\(game.todaySpecies.displayName)"
+                             : "今天的樹 \(Int(game.todayProgress * 100))%")
+                            .monospacedDigit()
                             .font(.fluxFont(.caption2))
                             .foregroundStyle(.secondary)
                     }
@@ -48,6 +54,11 @@ struct ForestProgressView: View {
                 RaindropView(drop: drop)
             }
         }
+        .background {
+            scenery.backdrop
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .allowsHitTesting(false)
+        }
         .fluxCard()
         .onChange(of: waterTrigger) { _, _ in triggerRain() }
     }
@@ -57,6 +68,13 @@ struct ForestProgressView: View {
             Text("我的森林")
                 .font(.fluxFont(.subheadline, weight: .semibold))
             Spacer()
+            Button(action: onOpenCollection) {
+                Label("圖鑑", systemImage: "book.closed.fill")
+                    .font(.fluxFont(.caption, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("森林圖鑑")
             Text("Lv \(game.level)")
                 .font(.fluxFont(.caption, weight: .semibold))
                 .foregroundStyle(FluxTheme.accent)
@@ -80,7 +98,15 @@ struct ForestProgressView: View {
                 ForEach(recentTrees) { tree in
                     Image(systemName: "tree.fill")
                         .font(.system(size: 16))
-                        .foregroundStyle(tree.species.color)
+                        .foregroundStyle(tree.species.style)
+                        .overlay(alignment: .topTrailing) {
+                            if tree.species.isRare {
+                                Image(systemName: "sparkle")
+                                    .font(.system(size: 7, weight: .bold))
+                                    .foregroundStyle(.yellow)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
                 }
             }
             .accessibilityElement(children: .ignore)
@@ -101,9 +127,8 @@ struct ForestProgressView: View {
 
     private var xpBar: some View {
         VStack(spacing: 4) {
-            ProgressView(value: Double(game.levelProgress.xpIntoLevel),
-                         total: Double(game.levelProgress.xpForNextLevel))
-                .tint(FluxTheme.accent)
+            GameProgressBar(value: Double(game.levelProgress.xpIntoLevel)
+                                / Double(max(game.levelProgress.xpForNextLevel, 1)))
             HStack {
                 Text("今日 +\(game.todayXP) XP")
                 Spacer()
@@ -112,6 +137,20 @@ struct ForestProgressView: View {
             }
             .font(.fluxFont(.caption2))
             .foregroundStyle(.secondary)
+
+            if let next = game.nextReward {
+                Text("Lv \(next.level) 解鎖 \(next.title)")
+                    .font(.fluxFont(.caption2))
+                    .foregroundStyle(FluxTheme.accent.opacity(0.85))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if let xpFloat {
+                XPFloatView(amount: xpFloat.amount)
+                    .id(xpFloat.id)
+                    .offset(y: -6)
+            }
         }
         .accessibilityElement(children: .combine)
     }
@@ -139,53 +178,88 @@ extension TreeSpecies {
         case .spruce: return Color(red: 0.20, green: 0.62, blue: 0.55)
         case .blossom: return Color(red: 0.98, green: 0.60, blue: 0.75)
         case .golden: return Color(red: 1.00, green: 0.80, blue: 0.30)
+        case .maple: return Color(red: 0.96, green: 0.45, blue: 0.24)
+        case .crystal: return Color(red: 0.55, green: 0.90, blue: 1.00)
+        case .moonlit: return Color(red: 0.74, green: 0.67, blue: 1.00)
+        case .rainbow: return Color(red: 1.00, green: 0.55, blue: 0.70)
         }
+    }
+
+    /// Fill for a fully grown tree; the rainbow tree gets a gradient.
+    var style: AnyShapeStyle {
+        guard self == .rainbow else { return AnyShapeStyle(color) }
+        return AnyShapeStyle(LinearGradient(colors: [.red, .orange, .yellow, .green, .cyan, .purple],
+                                            startPoint: .top, endPoint: .bottom))
+    }
+}
+
+extension ForestScenery {
+    var tint: Color {
+        switch self {
+        case .meadow: return Color(red: 0.45, green: 0.85, blue: 0.50)
+        case .lakeside: return Color(red: 0.35, green: 0.70, blue: 1.00)
+        case .autumn: return Color(red: 0.95, green: 0.55, blue: 0.25)
+        case .snowfield: return Color(red: 0.85, green: 0.92, blue: 1.00)
+        case .starry: return Color(red: 0.55, green: 0.45, blue: 0.95)
+        }
+    }
+
+    /// A faint tint and a large symbol behind the forest card's content.
+    var backdrop: some View {
+        ZStack(alignment: .topTrailing) {
+            LinearGradient(colors: [tint.opacity(0), tint.opacity(0.2)],
+                           startPoint: .top, endPoint: .bottom)
+            Image(systemName: symbolName)
+                .font(.system(size: 60))
+                .foregroundStyle(tint.opacity(0.1))
+                .padding(.top, 40)
+                .padding(.trailing, 16)
+        }
+        .accessibilityHidden(true)
     }
 }
 
 // MARK: - Tree View
-/// A single growing tree. Grey until it sprouts, then grows through three
-/// stages and takes its species colour once fully grown.
+/// A single growing tree. Grey until it sprouts, grows a little with every
+/// quarter of the goal, and takes its species fill once planted.
 struct TreeView: View {
     let growth: Double // 0.0 to 1.0
     var species: TreeSpecies = .sapling
     var size: CGFloat = 36
 
+    /// 0 = nothing yet, 1–4 = each quarter of the goal, 5 = planted.
     private var stage: Int {
-        switch growth {
-        case ..<0.000_1: return 0
-        case ..<0.4: return 1
-        case ..<1.0: return 2
-        default: return 3
-        }
+        if growth >= 1 { return 5 }
+        if growth <= 0.000_1 { return 0 }
+        return min(Int(growth * 4), 3) + 1
     }
 
-    private var treeColor: Color {
-        switch stage {
-        case 0: return Color.white.opacity(0.24)
-        case 1: return Color(red: 0.41, green: 0.68, blue: 0.58)
-        case 2: return Color(red: 0.32, green: 0.72, blue: 0.57)
-        default: return species.color
-        }
+    private static let growingColors: [Color] = [
+        Color.white.opacity(0.24),
+        Color(red: 0.45, green: 0.62, blue: 0.55),
+        Color(red: 0.41, green: 0.67, blue: 0.57),
+        Color(red: 0.36, green: 0.71, blue: 0.58),
+        Color(red: 0.32, green: 0.75, blue: 0.58),
+    ]
+
+    private static let scales: [CGFloat] = [0.55, 0.64, 0.73, 0.82, 0.9, 1.0]
+
+    private var fill: AnyShapeStyle {
+        stage == 5 ? species.style : AnyShapeStyle(Self.growingColors[stage])
     }
 
-    private var scale: CGFloat {
-        switch stage {
-        case 0: return 0.6
-        case 1: return 0.72
-        case 2: return 0.86
-        default: return 1.0
-        }
+    private var glow: Color {
+        stage == 5 ? species.color : Self.growingColors[stage]
     }
 
     var body: some View {
         Image(systemName: "tree.fill")
             .font(.system(size: size))
-            .foregroundColor(treeColor)
-            .scaleEffect(scale, anchor: .bottom)
-            .shadow(color: treeColor.opacity(0.4), radius: stage == 3 ? 6 : 0)
-            .animation(.spring(response: 0.6, dampingFraction: 0.65), value: stage)
-            .animation(.spring(response: 0.6, dampingFraction: 0.65), value: scale)
+            .foregroundStyle(fill)
+            .scaleEffect(Self.scales[stage], anchor: .bottom)
+            .shadow(color: glow.opacity(0.45), radius: stage == 5 ? 7 : 0)
+            .symbolEffect(.bounce, value: stage)
+            .animation(.spring(response: 0.6, dampingFraction: 0.6), value: stage)
     }
 }
 
