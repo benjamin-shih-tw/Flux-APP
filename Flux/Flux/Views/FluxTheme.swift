@@ -7,6 +7,10 @@ enum FluxTheme {
     static let accent = Color(red: 0.35, green: 0.75, blue: 1.0)
     static let border = Color.white.opacity(0.085)
     static let muted = Color(red: 0.62, green: 0.65, blue: 0.70)
+    /// Bottom space for scroll content so the last card can scroll clear of
+    /// the floating tab bar in MainTabView (52 pt buttons + 10 pt padding
+    /// + 7 pt bottom margin, plus breathing room).
+    static let tabBarClearance: CGFloat = 88
 }
 
 extension View {

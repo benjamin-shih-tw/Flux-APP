@@ -88,7 +88,7 @@ struct DashboardView: View {
                 }
                 .padding(.horizontal)
                 .padding(.top, 12)
-                .padding(.bottom, 28)
+                .padding(.bottom, FluxTheme.tabBarClearance)
             }
             .background(FluxTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
