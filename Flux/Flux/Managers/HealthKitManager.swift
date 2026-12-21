@@ -10,6 +10,7 @@ enum HealthSyncFilter {
         let id: UUID
         let amountML: Int
         let timestamp: Date
+        var version: Int = 1
     }
 
     struct ExternalSampleCandidate: Equatable {
@@ -25,13 +26,17 @@ enum HealthSyncFilter {
         _ candidates: [ExportCandidate],
         enabledAt: Date,
         syncedIDs: Set<String>,
-        inFlightIDs: Set<String>
+        inFlightIDs: Set<String>,
+        syncedVersions: [String: Int] = [:],
+        excludedIDs: Set<String> = []
     ) -> [ExportCandidate] {
         candidates.filter { item in
             let key = item.id.uuidString
-            return item.timestamp >= enabledAt
+            let previousVersion = syncedVersions[key] ?? (syncedIDs.contains(key) ? 1 : 0)
+            return (item.timestamp >= enabledAt || previousVersion > 0)
                 && (1...5000).contains(item.amountML)
-                && !syncedIDs.contains(key)
+                && item.version > previousVersion
+                && !excludedIDs.contains(key)
                 && !inFlightIDs.contains(key)
         }
     }
@@ -86,7 +91,20 @@ final class HealthKitManager {
     }
 
     private static var inFlightRecordIDs = Set<String>()
+    private static var inFlightDeletionIDs = Set<String>()
+    private let waterDeletions = HealthWaterDeletionQueue()
+    private let syncedRecords = PersistentHydrationIDs(key: syncedIDsKey)
+    private static let syncedVersionsKey = "flux_health_water_sync_versions"
+    private var deferredExports: [UUID: HealthSyncFilter.ExportCandidate] = [:]
     let healthStore = HKHealthStore()
+
+    private var syncedVersions: [String: Int] {
+        UserDefaults.standard.dictionary(forKey: Self.syncedVersionsKey) as? [String: Int] ?? [:]
+    }
+
+    static func isImportedRecord(_ id: UUID) -> Bool {
+        UserDefaults.standard.stringArray(forKey: importedIDsKey)?.contains(id.uuidString) ?? false
+    }
 
     var authorizationStatus: AuthorizationStatus = .notDetermined
     var isAuthorized: Bool = false
@@ -143,6 +161,7 @@ final class HealthKitManager {
             refreshAuthorization()
             if isAuthorized {
                 ensureEnabledTimestamp()
+                await retryPendingWaterDeletions()
                 await fetchTodayEnergyBurned()
                 await fetchTodayHealthWater()
             } else if authorizationStatus == .denied {
@@ -185,6 +204,7 @@ final class HealthKitManager {
     func refreshAll(records: [WaterRecord], modelContext: ModelContext? = nil) async {
         refreshAuthorization()
         guard isSupported, isHealthSyncEnabled else { return }
+        await retryPendingWaterDeletions()
         await fetchTodayEnergyBurned()
         await syncWaterRecords(records)
         if let modelContext, isExternalImportEnabled {
@@ -194,7 +214,17 @@ final class HealthKitManager {
     }
 
     func syncWaterRecords(_ records: [WaterRecord]) async {
-        guard !isSyncing, isSupported, isHealthSyncEnabled,
+        let candidates = records.map {
+            HealthSyncFilter.ExportCandidate(id: $0.id, amountML: $0.amountML, timestamp: $0.timestamp,
+                                             version: max(1, $0.healthSyncVersion ?? 1))
+        }
+        if isSyncing {
+            for item in candidates where (deferredExports[item.id]?.version ?? 0) <= item.version {
+                deferredExports[item.id] = item
+            }
+            return
+        }
+        guard isSupported, isHealthSyncEnabled,
               let waterType = HKObjectType.quantityType(forIdentifier: .dietaryWater) else { return }
         ensureEnabledTimestamp()
         guard let enabledAt = UserDefaults.standard.object(forKey: Self.enabledAtKey) as? Date else { return }
@@ -205,20 +235,40 @@ final class HealthKitManager {
         defer { isSyncing = false }
         lastErrorMessage = nil
 
-        var synced = Set(UserDefaults.standard.stringArray(forKey: Self.syncedIDsKey) ?? [])
-        let candidates = records.map {
-            HealthSyncFilter.ExportCandidate(id: $0.id, amountML: $0.amountML, timestamp: $0.timestamp)
+        var wroteAny = false
+        var batch = candidates
+        repeat {
+            if await exportBatch(batch, enabledAt: enabledAt, waterType: waterType) { wroteAny = true }
+            await retryPendingWaterDeletions()
+            batch = Array(deferredExports.values)
+            deferredExports.removeAll()
+        } while !batch.isEmpty && isHealthSyncEnabled
+
+        syncedRecordCount = syncedRecords.values.count
+        if wroteAny || lastSyncDate == nil {
+            let now = Date()
+            lastSyncDate = now
+            UserDefaults.standard.set(now, forKey: Self.lastSyncKey)
         }
+    }
+
+    private func exportBatch(_ candidates: [HealthSyncFilter.ExportCandidate], enabledAt: Date, waterType: HKQuantityType) async -> Bool {
+        let imported = Set(UserDefaults.standard.stringArray(forKey: Self.importedIDsKey) ?? [])
         let pending = HealthSyncFilter.exportableRecords(
             candidates,
             enabledAt: enabledAt,
-            syncedIDs: synced,
-            inFlightIDs: Self.inFlightRecordIDs
+            syncedIDs: syncedRecords.values,
+            inFlightIDs: Self.inFlightRecordIDs,
+            syncedVersions: syncedVersions,
+            excludedIDs: waterDeletions.deletedIDs.union(imported)
         )
 
         var wroteAny = false
         for item in pending {
             let id = item.id.uuidString
+            let previous = syncedVersions[id] ?? (syncedRecords.contains(id) ? 1 : 0)
+            guard isHealthSyncEnabled, !waterDeletions.deletedIDs.contains(id), item.version > previous,
+                  !Self.inFlightRecordIDs.contains(id) else { continue }
             Self.inFlightRecordIDs.insert(id)
             defer { Self.inFlightRecordIDs.remove(id) }
 
@@ -229,64 +279,84 @@ final class HealthKitManager {
                 end: item.timestamp,
                 metadata: [
                     HKMetadataKeySyncIdentifier: id,
-                    HKMetadataKeySyncVersion: 1,
+                    HKMetadataKeySyncVersion: item.version,
                     HKMetadataKeyWasUserEntered: true
                 ]
             )
             do {
                 try await healthStore.save(sample)
-                synced.insert(id)
+                syncedRecords.insert(id)
+                var versions = syncedVersions
+                versions[id] = max(versions[id] ?? 0, item.version)
+                UserDefaults.standard.set(versions, forKey: Self.syncedVersionsKey)
                 wroteAny = true
-                UserDefaults.standard.set(Array(synced), forKey: Self.syncedIDsKey)
             } catch {
                 self.error = error
                 self.lastErrorMessage = error.localizedDescription
             }
         }
 
-        syncedRecordCount = synced.count
-        if wroteAny || lastSyncDate == nil {
-            let now = Date()
-            lastSyncDate = now
-            UserDefaults.standard.set(now, forKey: Self.lastSyncKey)
-        }
+        return wroteAny
     }
 
     /// Delete the matching Apple Health dietaryWater sample when a Flux record
     /// is deleted in History or undone on Apple Watch.
     func deleteWaterRecord(id: UUID) async {
         let key = id.uuidString
-        var synced = Set(UserDefaults.standard.stringArray(forKey: Self.syncedIDsKey) ?? [])
-        synced.remove(key)
-        UserDefaults.standard.set(Array(synced), forKey: Self.syncedIDsKey)
-        syncedRecordCount = synced.count
+        let imported = UserDefaults.standard.stringArray(forKey: Self.importedIDsKey) ?? []
+        if imported.contains(key) {
+            syncedRecords.remove(key)
+            syncedRecordCount = syncedRecords.values.count
+            return // Flux cannot delete a sample written by another app.
+        }
+        // Queue before checking permissions or awaiting HealthKit. Even
+        // a currently-disabled integration can have previously exported data.
+        waterDeletions.enqueue(key)
+        await retryPendingWaterDeletions()
+    }
 
+    private func retryPendingWaterDeletions() async {
         guard isSupported, isHealthSyncEnabled,
               let waterType = HKObjectType.quantityType(forIdentifier: .dietaryWater) else { return }
         refreshAuthorization()
         guard isAuthorized else { return }
 
-        let predicate = HKQuery.predicateForObjects(
-            withMetadataKey: HKMetadataKeySyncIdentifier,
-            allowedValues: [key]
-        )
-        do {
-            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int, Error>) in
-                healthStore.deleteObjects(of: waterType, predicate: predicate) { _, deletedCount, error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume(returning: deletedCount)
+        var completed = false
+        for key in waterDeletions.pendingIDs.sorted() {
+            guard waterDeletions.pendingIDs.contains(key), !Self.inFlightRecordIDs.contains(key),
+                  Self.inFlightDeletionIDs.insert(key).inserted else { continue }
+            defer { Self.inFlightDeletionIDs.remove(key) }
+            let predicate = HKQuery.predicateForObjects(
+                withMetadataKey: HKMetadataKeySyncIdentifier, allowedValues: [key]
+            )
+            do {
+                let success = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+                    healthStore.deleteObjects(of: waterType, predicate: predicate) { success, _, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume(returning: success)
+                        }
                     }
                 }
+                waterDeletions.acknowledge(key, success: success)
+                guard success else {
+                    lastErrorMessage = "Apple 健康未確認刪除，稍後會重試。"
+                    continue
+                }
+                syncedRecords.remove(key)
+                completed = true
+            } catch {
+                self.error = error
+                self.lastErrorMessage = error.localizedDescription
             }
+        }
+        if completed {
+            syncedRecordCount = syncedRecords.values.count
             let now = Date()
             lastSyncDate = now
             UserDefaults.standard.set(now, forKey: Self.lastSyncKey)
             await fetchTodayHealthWater()
-        } catch {
-            self.error = error
-            self.lastErrorMessage = error.localizedDescription
         }
     }
 

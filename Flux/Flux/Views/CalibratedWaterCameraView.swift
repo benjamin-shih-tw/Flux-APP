@@ -531,15 +531,18 @@ struct CalibratedWaterCameraView: View {
     let hasBottle: Bool
     let bottleOpeningDiameterCM: Double?
     let onCapture: (CalibratedWaterCapture) async -> String?
+    let onCameraPermission: (Bool) -> Void
 
     init(
         hasBottle: Bool,
         bottleOpeningDiameterCM: Double? = nil,
+        onCameraPermission: @escaping (Bool) -> Void = { _ in },
         onCapture: @escaping (CalibratedWaterCapture) async -> String?
     ) {
         self.hasBottle = hasBottle
         self.bottleOpeningDiameterCM = bottleOpeningDiameterCM
         self.onCapture = onCapture
+        self.onCameraPermission = onCameraPermission
     }
 
     @State private var controller = WaterCameraController()
@@ -580,6 +583,7 @@ struct CalibratedWaterCameraView: View {
             .task(id: size) {
                 permitted = await AVCaptureDevice.requestAccess(for: .video)
                 guard !Task.isCancelled else { return }
+                onCameraPermission(permitted)
                 guard permitted else {
                     message = "請在系統設定允許 Flux 使用相機。"
                     return

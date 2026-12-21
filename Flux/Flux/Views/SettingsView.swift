@@ -155,6 +155,8 @@ struct SettingsView: View {
             }
             .listRowBackground(FluxTheme.surface)
             .scrollContentBackground(.hidden)
+            // Form ignores manual padding; reserve space for the floating tab bar.
+            .contentMargins(.bottom, FluxTheme.tabBarClearance, for: .scrollContent)
             .background(FluxTheme.background)
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.large)

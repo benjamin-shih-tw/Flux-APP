@@ -17,7 +17,6 @@ struct AnalyticsView: View {
     @Query private var settingsList: [UserSettings]
     @Query(sort: \WaterRecord.timestamp, order: .reverse) private var waterRecords: [WaterRecord]
     @Environment(\.modelContext) private var modelContext
-    @Environment(HealthKitManager.self) private var healthManager
     @State private var showsSevenDayAverage = false
     @State private var showsHistory = false
     @State private var monthOffset = 0
@@ -107,6 +106,15 @@ struct AnalyticsView: View {
         return longest
     }
 
+    /// Milestones come from the game engine so they are judged on the whole
+    /// history, independent of the month shown in the heatmap.
+    private var gameState: HydrationGameState {
+        HydrationGameEngine.state(
+            entries: waterRecords.map { HydrationEntry(amountML: $0.amountML, timestamp: $0.timestamp) },
+            baseGoalML: currentSettings.baseGoalML
+        )
+    }
+
     private var daysMetThisMonth: Int {
         currentMonthDays.filter { $0.amountML >= dailyGoalML }.count
     }
@@ -124,16 +132,6 @@ struct AnalyticsView: View {
         lastSevenDays.reduce(0) { $0 + $1.amountML } / 7
     }
 
-    private var recentRecords: [WaterRecord] { Array(waterRecords.prefix(12)) }
-
-    private var csvExport: String {
-        let formatter = ISO8601DateFormatter()
-        let rows = waterRecords
-            .sorted { $0.timestamp < $1.timestamp }
-            .map { "\(formatter.string(from: $0.timestamp)),\($0.amountML)" }
-        return (["timestamp,amount_ml"] + rows).joined(separator: "\n")
-    }
-
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -147,7 +145,7 @@ struct AnalyticsView: View {
                                 .font(.system(size: 18))
                                 .frame(width: 38, height: 38)
                         }
-                        .accessibilityLabel("近期紀錄")
+                        .accessibilityLabel("飲水紀錄")
                     }
                     .padding(.bottom, 2)
                     HStack(spacing: 3) {
@@ -164,21 +162,12 @@ struct AnalyticsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
-                .padding(.bottom, 24)
+                .padding(.bottom, FluxTheme.tabBarClearance)
             }
             .background(FluxTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showsHistory) {
-                NavigationStack {
-                    ScrollView { recentLogCard.padding() }
-                        .background(FluxTheme.background)
-                        .navigationTitle("近期紀錄")
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { showsHistory = false }
-                            }
-                        }
-                }
+                HydrationHistorySheet()
             }
         }
     }
@@ -350,80 +339,48 @@ struct AnalyticsView: View {
     }
 
     private var achievementsCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let milestones = gameState.milestones
+        return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("里程碑")
                     .font(.fluxFont(size: 13.5, relativeTo: .subheadline, weight: .semibold))
                 Spacer()
-                Text("\((!waterRecords.isEmpty ? 1 : 0) + (currentGoalStreak >= 7 ? 1 : 0) + (daysMetThisMonth >= 15 ? 1 : 0)) / 3")
+                Text("\(milestones.filter(\.isUnlocked).count) / \(milestones.count)")
                     .font(.fluxFont(size: 12, relativeTo: .caption, weight: .semibold))
                     .foregroundStyle(FluxTheme.accent)
             }
-            HStack {
-                achievement("drop.fill", unlocked: !waterRecords.isEmpty)
-                Spacer()
-                achievement("calendar", unlocked: currentGoalStreak >= 7)
-                Spacer()
-                achievement("leaf.fill", unlocked: daysMetThisMonth >= 15)
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(milestones) { milestone in
+                    achievement(milestone)
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
         .padding(14)
         .fluxCard(cornerRadius: 20)
     }
 
-    private func achievement(_ symbol: String, unlocked: Bool) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 21, weight: .medium))
-            .foregroundStyle(unlocked ? FluxTheme.accent : FluxTheme.muted.opacity(0.55))
-            .frame(width: 51, height: 51)
-            .background(unlocked ? FluxTheme.accent.opacity(0.12) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
-            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(unlocked ? FluxTheme.accent.opacity(0.55) : .white.opacity(0.1), lineWidth: 1) }
-    }
-
-    private var recentLogCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("近期紀錄")
-                    .font(.fluxFont(.headline))
-                Spacer()
-                ShareLink(item: csvExport) {
-                    Label("匯出 CSV", systemImage: "doc.text")
-                        .font(.fluxFont(.caption, weight: .bold))
-                }
-            }
-
-            if recentRecords.isEmpty {
-                Text("尚無飲水紀錄。可在首頁快速記錄，或掃描水瓶。")
-                    .font(.fluxFont(.subheadline))
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(recentRecords) { record in
-                    HStack {
-                        Image(systemName: "drop")
-                            .foregroundStyle(FluxTheme.accent)
-                        Text(record.timestamp.formatted(date: .abbreviated, time: .shortened))
-                            .font(.fluxFont(.subheadline))
-                        Spacer()
-                        Text("+\(record.amountML) ml")
-                            .font(.fluxFont(.subheadline, weight: .bold).monospacedDigit())
-                        Button(role: .destructive) {
-                            let deletedID = record.id
-                            modelContext.delete(record)
-                            Task { await healthManager.deleteWaterRecord(id: deletedID) }
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.fluxFont(.caption))
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("刪除紀錄")
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
+    private func achievement(_ milestone: Milestone) -> some View {
+        let unlocked = milestone.isUnlocked
+        return VStack(spacing: 5) {
+            Image(systemName: milestone.symbolName)
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(unlocked ? FluxTheme.accent : FluxTheme.muted.opacity(0.55))
+                .frame(width: 51, height: 51)
+                .background(unlocked ? FluxTheme.accent.opacity(0.12) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+                .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(unlocked ? FluxTheme.accent.opacity(0.55) : .white.opacity(0.1), lineWidth: 1) }
+            Text(milestone.title)
+                .font(.fluxFont(size: 11, relativeTo: .caption2, weight: .semibold))
+                .foregroundStyle(unlocked ? Color.primary : FluxTheme.muted)
+            Text(unlocked ? "已達成" : milestone.target > 1 ? "\(milestone.progress) / \(milestone.target)" : milestone.detail)
+                .font(.fluxFont(size: 10, relativeTo: .caption2).monospacedDigit())
+                .foregroundStyle(FluxTheme.muted)
+                .multilineTextAlignment(.center)
         }
-        .padding()
-        .fluxCard(cornerRadius: 20)
-        .padding(.horizontal)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(unlocked
+            ? "\(milestone.title)，已達成"
+            : "\(milestone.title)，未達成。\(milestone.detail)，目前 \(milestone.progress)／\(milestone.target)")
     }
 
     private func total(for date: Date) -> Int {
